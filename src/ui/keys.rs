@@ -459,15 +459,15 @@ impl App {
                         self.confirm_send = Some(cs);
                         return;
                     }
+                    let Some(acct) = self.accounts.get(cs.account_idx).cloned() else {
+                        self.set_toast("账号已不存在，无法发送");
+                        return;
+                    };
                     if let (Some(did), Some(db)) = (cs.draft_id, self.engine.cache()) {
                         if let Err(e) = db.delete_draft(did) {
                             tracing::warn!(err = %e, "删除草稿失败");
                         }
                     }
-                    let Some(acct) = self.accounts.get(cs.account_idx).cloned() else {
-                        self.set_toast("账号已不存在，无法发送");
-                        return;
-                    };
                     let sent_folder = self.sent_folder_for(&acct.id);
                     self.sending_pending += 1;
                     self.set_toast(format!("正在通过 {} 发送...", acct.id));
