@@ -97,3 +97,52 @@
 cargo clippy --all-targets -j 2 -- -D warnings
 cargo test -j 2
 ```
+
+---
+
+## 第二轮复审增量（基线：`4f083b7` → `5428b40`）
+
+- **上轮 5 项状态**：
+  - [x] #1 `events.rs` 空包短路、去多余 clone、线性/索引分流及 4 项单测（`ef40589`）
+  - [x] #2 `engine.rs` 写库失败不推进游标且保留内存 `raw_html`/`raw_headers`（`ef40589`）
+  - [x] #3 `app.rs` 恢复 `sort_by_key` 稳定排序（`bfba1ec`）
+  - [x] #4 `db.rs` 合并单条 SQL + `!=` 过滤 + 单行 API 委托 + `mails_au` 限定列（`bfba1ec`）
+  - [x] #5 `model.rs` 恢复 `chunks_exact(2)` + `parse.rs` 修正错别字（`bfba1ec`）
+- **验证状态**：`cargo clippy --all-targets -j 2 -- -D warnings` 0 警告；`cargo test -j 2` 53 项全通过。
+
+### 6. [P1] `CacheDb::open` 每次启动无条件执行 `DROP TRIGGER` + `CREATE TRIGGER`，存在多进程竞态与启动写锁
+
+- **位置**：`src/store/db.rs:109-117`
+- **引入提交**：`bfba1ec`
+- **现状与问题**：
+  ```sql
+  DROP TRIGGER IF EXISTS mails_au;
+  CREATE TRIGGER mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
+  ```
+  1. **多进程竞态导致打开缓存失败**：`execute_batch` 逐条自动提交，且 `CREATE TRIGGER` 去掉了 `IF NOT EXISTS`。当 TUI 运行的同时执行 `mcode list` / `mcode -c` 等 CLI 命令，两个进程并发 `open` 时可能交错执行 `A: DROP` → `B: CREATE` → `A: CREATE`，抛出 `trigger mails_au already exists`，使 `CacheDb::open_default()` 失败并降级为纯内存模式。
+  2. **每次启动都做 DDL 写入**：即使是只读命令（`mcode list`、`mcode cache stats`）每次启动也会修改 `sqlite_master`、申请写锁并递增 `schema_version`，导致正在运行的 TUI 中 `prepare_cached` 语句缓存失效重编译。
+- **修改建议**：
+  - 在 `CacheDb::open` 初始化建表后，先查 `sqlite_master`：
+    ```sql
+    SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'mails_au'
+    ```
+  - 仅当触发器不存在，或其定义不包含 `AFTER UPDATE OF` 时，才在一个事务（`BEGIN IMMEDIATE ... COMMIT`）内执行：
+    ```sql
+    DROP TRIGGER IF EXISTS mails_au;
+    CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
+        INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+        VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+        INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+        VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+    END;
+    ```
+  - 补充单测：
+    1. 模拟旧版无 `OF` 列的 `mails_au` 触发器，验证重新 `CacheDb::open` 后自动迁移成功；
+    2. 并发多次 `CacheDb::open` 同一个数据库文件不报错，且 `UPDATE mails SET unread = ...` 不触发 FTS 重建（或 `schema_version` 二次打开不再增长）。
+
+- **修复状态**：已在 `42d6e5b` 按上述方案修复。建表批次改用 `CREATE TRIGGER IF NOT EXISTS`；平时只做一次 `sqlite_master` 只读查询，仅当旧触发器缺少 `AFTER UPDATE OF` 时用 `BEGIN IMMEDIATE` + 事务内二次确认迁移。已补 3 个测试：旧触发器自动迁移且 FTS 仍可搜到正文、重复打开 `schema_version` 不增长、8 线程并发 open 不报错。
+
+### 7. [合入前清理] 临时审核文档是否保留
+
+- **位置**：`prob/feat-opencode-review.md`（提交 `5428b40`）
+- **说明**：合入公开仓库 `main` 分支前，确认是否删除 `prob/` 目录，避免过程性审核笔记进入主干。
