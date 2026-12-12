@@ -219,8 +219,10 @@ impl Engine {
                     },
                 );
             }
-            for (f, uid, unread, flagged) in &flag_updates {
-                let _ = db.update_flags(&acct, f, *uid, Some(*unread), Some(*flagged));
+            if !flag_updates.is_empty() {
+                if let Err(e) = db.apply_flag_updates(&acct, &flag_updates) {
+                    tracing::warn!(account = %acct, err = %e, "写入标志变更失败");
+                }
             }
         })
         .await;
@@ -263,8 +265,10 @@ impl Engine {
                     },
                 );
             }
-            for (f, uid, unread, flagged) in &flag_updates {
-                let _ = db.update_flags(&account_id, f, *uid, Some(*unread), Some(*flagged));
+            if !flag_updates.is_empty() {
+                if let Err(e) = db.apply_flag_updates(&account_id, &flag_updates) {
+                    tracing::warn!(account = %account_id, err = %e, "写入标志变更失败");
+                }
             }
         });
     }
@@ -578,8 +582,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.update_flags(&aid, &f, u, Some(!seen), None);
+                            if let Err(e) = db.update_flags_batch(&aid, &f, &us, Some(!seen), None) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量更新已读标志失败");
                             }
                         })
                         .await;
@@ -620,8 +624,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.update_flags(&aid, &f, u, None, Some(flagged));
+                            if let Err(e) = db.update_flags_batch(&aid, &f, &us, None, Some(flagged)) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量更新标星失败");
                             }
                         })
                         .await;
@@ -666,8 +670,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.delete_cached_mail(&aid, &f, u);
+                            if let Err(e) = db.delete_mails_batch(&aid, &f, &us) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量删除缓存失败");
                             }
                         })
                         .await;
@@ -711,8 +715,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.delete_cached_mail(&aid, &f, u);
+                            if let Err(e) = db.delete_mails_batch(&aid, &f, &us) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量清理已移动缓存失败");
                             }
                         })
                         .await;

@@ -378,6 +378,73 @@ impl CacheDb {
         Ok(())
     }
 
+    /// 批量更新同一文件夹内多封邮件的已读/标星标志（单事务，避免逐封 fsync）
+    pub fn update_flags_batch(&self, account: &str, folder_raw: &str, uids: &[u32], unread: Option<bool>, flagged: Option<bool>) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            if let Some(u) = unread {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE mails SET unread = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
+                )?;
+                for uid in uids {
+                    stmt.execute(params![u as i32, account, folder_raw, uid])?;
+                }
+            }
+            if let Some(f) = flagged {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE mails SET flagged = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
+                )?;
+                for uid in uids {
+                    stmt.execute(params![f as i32, account, folder_raw, uid])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 批量删除/移走同一文件夹内多封邮件（单事务）
+    pub fn delete_mails_batch(&self, account: &str, folder_raw: &str, uids: &[u32]) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
+            )?;
+            for uid in uids {
+                stmt.execute(params![account, folder_raw, uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 应用增量同步顺带观测到的标志变化（可跨文件夹，单事务）
+    pub fn apply_flag_updates(&self, account: &str, updates: &[(String, u32, bool, bool)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE mails SET unread = ?1, flagged = ?2 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5",
+            )?;
+            for (folder_raw, uid, unread, flagged) in updates {
+                stmt.execute(params![*unread as i32, *flagged as i32, account, folder_raw, uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 从缓存移除已删除/已移走的邮件
     pub fn delete_cached_mail(&self, account: &str, folder_raw: &str, uid: u32) -> Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -791,6 +858,64 @@ mod tests {
         assert_eq!(top2.len(), 2);
         assert_eq!(top2[0].subject, "newest");
         assert_eq!(top2[1].subject, "middle");
+        cleanup(&p);
+    }
+
+    /// 批量标标志/删除结果需与逐封调用完全一致，且不波及其他文件夹
+    #[test]
+    fn batch_flags_and_delete_match_single_row_semantics() {
+        let (db, p) = temp_db("batch-ops");
+        let mut mails: Vec<Mail> = (1..=200)
+            .map(|uid| mk_mail("qq", FolderKind::Inbox, "INBOX", uid, &format!("m{uid}"), uid as i64))
+            .collect();
+        mails.push(mk_mail("qq", FolderKind::Sent, "Sent", 1, "sent", 500));
+        db.upsert_mails(&mails).unwrap();
+
+        let uids: Vec<u32> = (1..=200).collect();
+        db.update_flags_batch("qq", "INBOX", &uids, Some(false), Some(true)).unwrap();
+        let inbox = db.load_mails("qq", Some("INBOX"), 500).unwrap();
+        assert_eq!(inbox.len(), 200);
+        assert!(inbox.iter().all(|m| !m.unread && m.flagged), "200 行应全部标已读并标星");
+        let sent = db.load_mails("qq", Some("Sent"), 10).unwrap();
+        assert!(sent[0].unread && !sent[0].flagged, "其他文件夹不应被波及");
+
+        db.delete_mails_batch("qq", "INBOX", &uids).unwrap();
+        assert!(db.load_mails("qq", Some("INBOX"), 500).unwrap().is_empty());
+        assert_eq!(db.load_mails("qq", Some("Sent"), 10).unwrap().len(), 1);
+
+        // 空列表应为无操作而不是报错
+        db.delete_mails_batch("qq", "INBOX", &[]).unwrap();
+        db.update_flags_batch("qq", "INBOX", &[], Some(true), None).unwrap();
+        cleanup(&p);
+    }
+
+    /// 增量同步观测到的标志变更可跨文件夹一次事务写入
+    #[test]
+    fn apply_flag_updates_crosses_folders() {
+        let (db, p) = temp_db("flag-updates");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "a", 1),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "b", 2),
+            mk_mail("qq", FolderKind::Sent, "Sent", 1, "c", 3),
+        ])
+        .unwrap();
+
+        db.apply_flag_updates(
+            "qq",
+            &[
+                ("INBOX".to_string(), 1, false, true),
+                ("Sent".to_string(), 1, false, false),
+            ],
+        )
+        .unwrap();
+
+        let inbox = db.load_mails("qq", Some("INBOX"), 50).unwrap();
+        let first = inbox.iter().find(|m| m.uid == 1).unwrap();
+        let second = inbox.iter().find(|m| m.uid == 2).unwrap();
+        assert!(!first.unread && first.flagged);
+        assert!(second.unread && !second.flagged, "未列出的行不应变化");
+        let sent = db.load_mails("qq", Some("Sent"), 10).unwrap();
+        assert!(!sent[0].unread && !sent[0].flagged, "跨文件夹的更新应生效");
         cleanup(&p);
     }
 }
