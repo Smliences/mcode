@@ -154,6 +154,14 @@ pub enum Cmd {
     /// 本地 SQLite 缓存管理
     #[command(subcommand)]
     Cache(CacheCmd),
+    /// 从本地缓存查询常用联系人地址
+    Contacts {
+        /// 过滤关键词（邮箱或姓名）
+        query: Option<String>,
+        /// 最多显示条数
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+    },
     /// 账号管理
     #[command(subcommand)]
     Account(AccountCmd),
@@ -215,6 +223,11 @@ pub enum AccountCmd {
         source: String,
         /// 来源文件路径，不写则自动查找
         path: Option<String>,
+    },
+    /// 为 OAuth2 账号执行交互式授权（Outlook / Office 365 设备码登录）
+    Auth {
+        /// 账号 id
+        id: String,
     },
     /// 列出支持的服务商预设
     Providers,

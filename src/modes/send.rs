@@ -9,14 +9,15 @@ use anyhow::{bail, Context, Result};
 
 use crate::account::Account;
 use crate::cli::FilterArgs;
+use crate::engine::Engine;
 use crate::imap::conn::friendly;
-use crate::secret::Resolver;
-use crate::smtp::{format_draft, parse_draft, send_mail, OutgoingMail};
+use crate::imap::ops;
+use crate::smtp::{format_draft_with_hints, parse_draft, send_mail_with_raw, OutgoingMail};
 
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     accounts: &[Account],
-    resolver: &Arc<Resolver>,
+    engine: &Arc<Engine>,
     filter: &FilterArgs,
     rcpt: Vec<String>,
     cc: Vec<String>,
@@ -79,13 +80,14 @@ pub async fn run(
         references: None,
     };
 
-    // 缺少收件人或正文时，用 $EDITOR 打开草稿模板
+    // 缺少收件人或正文时，用 $EDITOR 打开草稿模板（附常用联系人与账号签名）
     let need_editor = mail.to.is_empty() || mail.body.is_empty();
     if need_editor {
         if !io::stdin().is_terminal() {
             bail!("非交互模式下必须提供 --to 和 --body（或通过管道传入正文）");
         }
-        mail = edit_draft_in_editor(acct, &mail)?;
+        let contacts = load_contact_hints(engine.cache().map(|c| c.as_ref()));
+        mail = edit_draft_in_editor(acct, &mail, &contacts)?;
         if mail.to.is_empty() {
             eprintln!("收件人为空，已取消发送。");
             return Ok(1);
@@ -121,9 +123,12 @@ pub async fn run(
         }
     }
 
-    let password = resolver.resolve(&acct.password).context("读取发件账号凭据失败")?;
-    match send_mail(acct, &password, &mail, timeout).await {
-        Ok(msg_id) => {
+    let password = engine.resolve_credential(acct, timeout).await.context("读取发件账号凭据失败")?;
+    match send_mail_with_raw(acct, &password, &mail, timeout).await {
+        Ok((msg_id, raw_mime)) => {
+            if acct.append_sent {
+                let _ = ops::append_to_sent(None, acct, &password, None, &raw_mime, timeout).await;
+            }
             if json {
                 println!(
                     "{}",
@@ -165,12 +170,23 @@ pub async fn run(
     }
 }
 
-pub fn edit_draft_in_editor(acct: &Account, initial: &OutgoingMail) -> Result<OutgoingMail> {
+pub fn load_contact_hints(db: Option<&crate::store::CacheDb>) -> Vec<String> {
+    db.and_then(|d| d.list_known_contacts(None, 8).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(email, name, _)| match name {
+            Some(n) if !n.is_empty() => format!("{n} <{email}>"),
+            _ => email,
+        })
+        .collect()
+}
+
+pub fn edit_draft_in_editor(acct: &Account, initial: &OutgoingMail, contacts: &[String]) -> Result<OutgoingMail> {
     let dir = std::env::temp_dir().join("mcode-drafts");
     std::fs::create_dir_all(&dir)?;
     let ts = chrono::Local::now().timestamp_millis();
     let path = dir.join(format!("draft-{ts}.eml.txt"));
-    let content = format_draft(acct, initial);
+    let content = format_draft_with_hints(acct, initial, contacts);
     std::fs::write(&path, &content)?;
     crate::config::chmod600(&path);
 

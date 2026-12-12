@@ -6,6 +6,7 @@ pub mod engine;
 pub mod imap;
 pub mod mail;
 pub mod modes;
+pub mod oauth;
 pub mod secret;
 pub mod smtp;
 pub mod store;

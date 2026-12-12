@@ -8,7 +8,7 @@ use chrono::Local;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::account::provider::Tls;
-use crate::account::Account;
+use crate::account::{Account, AuthMode};
 use crate::imap::conn::{base64_bytes, tcp_connect_to, tls_wrap, Stream};
 use crate::mail::Mail;
 
@@ -72,6 +72,17 @@ impl OutgoingMail {
             let trimmed = m.trim_matches(['<', '>']);
             format!("<{trimmed}>")
         });
+        let mut refs: Vec<String> = orig
+            .references
+            .iter()
+            .map(|r| format!("<{}>", r.trim_matches(['<', '>'])))
+            .collect();
+        if let Some(m) = &mid {
+            if !refs.contains(m) {
+                refs.push(m.clone());
+            }
+        }
+        let references = if refs.is_empty() { None } else { Some(refs.join(" ")) };
         OutgoingMail {
             to: vec![orig.from.email.clone()],
             cc: vec![],
@@ -79,8 +90,8 @@ impl OutgoingMail {
             subject: subj,
             body: quoted,
             attachments: vec![],
-            in_reply_to: mid.clone(),
-            references: mid,
+            in_reply_to: mid,
+            references,
         }
     }
 
@@ -115,10 +126,19 @@ impl OutgoingMail {
 
 /// 生成供 `$EDITOR` 编辑的纯文本邮件模板
 pub fn format_draft(from: &Account, mail: &OutgoingMail) -> String {
+    format_draft_with_hints(from, mail, &[])
+}
+
+/// 生成供 `$EDITOR` 编辑的纯文本邮件模板（自动附带账号签名与常用联系人提示）
+pub fn format_draft_with_hints(from: &Account, mail: &OutgoingMail, contacts: &[String]) -> String {
     let mut s = String::new();
     s.push_str(&format!("# 发件人: {} ({})\n", from.id, from.email));
     s.push_str("# 编辑完成后保存退出；把 To 留空则取消发送。多个地址用英文逗号分隔。\n");
     s.push_str("# 如需添加附件，可填写或追加多行 Attach: /path/to/file\n");
+    if !contacts.is_empty() {
+        let preview: Vec<&str> = contacts.iter().take(6).map(|c| c.as_str()).collect();
+        s.push_str(&format!("# 常用联系人: {}\n", preview.join(", ")));
+    }
     s.push_str(&format!("To: {}\n", mail.to.join(", ")));
     s.push_str(&format!("Cc: {}\n", mail.cc.join(", ")));
     s.push_str(&format!("Bcc: {}\n", mail.bcc.join(", ")));
@@ -134,7 +154,17 @@ pub fn format_draft(from: &Account, mail: &OutgoingMail) -> String {
         s.push_str(&format!("In-Reply-To: {irt}\n"));
     }
     s.push('\n');
-    s.push_str(&mail.body);
+    let mut body = mail.body.clone();
+    if let Some(sig) = from.signature.as_deref().map(str::trim).filter(|x| !x.is_empty()) {
+        if !body.contains(sig) {
+            if body.trim().is_empty() {
+                body = format!("\n\n-- \n{sig}\n");
+            } else {
+                body.push_str(&format!("\n\n-- \n{sig}\n"));
+            }
+        }
+    }
+    s.push_str(&body);
     if !s.ends_with('\n') {
         s.push('\n');
     }
@@ -332,6 +362,12 @@ fn dot_stuff(raw: &[u8]) -> Vec<u8> {
 
 /// 异步 SMTP 发送，带总超时；返回生成的 Message-ID
 pub async fn send_mail(acct: &Account, password: &str, mail: &OutgoingMail, timeout: Duration) -> Result<String> {
+    let (msg_id, _) = send_mail_with_raw(acct, password, mail, timeout).await?;
+    Ok(msg_id)
+}
+
+/// 异步 SMTP 发送，返回 `(Message-ID, 原始 RFC 5322 字节)`（供可选 IMAP APPEND 到已发送箱）
+pub async fn send_mail_with_raw(acct: &Account, password: &str, mail: &OutgoingMail, timeout: Duration) -> Result<(String, Vec<u8>)> {
     mail.validate()?;
     match tokio::time::timeout(timeout, send_mail_inner(acct, password, mail)).await {
         Ok(r) => r,
@@ -339,7 +375,7 @@ pub async fn send_mail(acct: &Account, password: &str, mail: &OutgoingMail, time
     }
 }
 
-async fn send_mail_inner(acct: &Account, password: &str, mail: &OutgoingMail) -> Result<String> {
+async fn send_mail_inner(acct: &Account, password: &str, mail: &OutgoingMail) -> Result<(String, Vec<u8>)> {
     let (msg_id, raw_mime) = build_mime(acct, mail)?;
     let tcp = tcp_connect_to(acct.proxy.as_ref(), &acct.smtp_host, acct.smtp_port).await?;
 
@@ -370,8 +406,13 @@ async fn send_mail_inner(acct: &Account, password: &str, mail: &OutgoingMail) ->
     let ehlo = send_cmd(&mut r, "EHLO mcode.local", &[250]).await?;
     let ehlo_up = ehlo.to_ascii_uppercase();
 
-    // 认证：优先 AUTH PLAIN（支持时一轮完成），否则 AUTH LOGIN
-    if ehlo_up.contains("AUTH") && ehlo_up.contains("PLAIN") {
+    // 认证：OAuth2 走 AUTH XOAUTH2；密码账号优先 AUTH PLAIN，否则 AUTH LOGIN
+    if acct.auth == AuthMode::OAuth2 {
+        let b64 = crate::oauth::xoauth2_b64(&acct.login, password);
+        send_cmd(&mut r, &format!("AUTH XOAUTH2 {b64}"), &[235])
+            .await
+            .context("SMTP AUTH XOAUTH2 认证失败")?;
+    } else if ehlo_up.contains("AUTH") && ehlo_up.contains("PLAIN") {
         let mut token = Vec::with_capacity(acct.login.len() + password.len() + 2);
         token.push(0);
         token.extend_from_slice(acct.login.as_bytes());
@@ -402,7 +443,7 @@ async fn send_mail_inner(acct: &Account, password: &str, mail: &OutgoingMail) ->
     }
 
     let _ = send_cmd(&mut r, "QUIT", &[221, 250]).await;
-    Ok(msg_id)
+    Ok((msg_id, raw_mime))
 }
 
 async fn send_cmd(r: &mut BufReader<Stream>, cmd: &str, expect: &[u16]) -> Result<String> {

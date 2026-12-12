@@ -58,6 +58,9 @@ async fn run(cli: Cli) -> Result<i32> {
     if let Some(Cmd::Cache(cc)) = cli.cmd {
         return modes::cache::run_cache(cc, &cfg);
     }
+    if let Some(Cmd::Contacts { query, limit }) = cli.cmd {
+        return modes::cache::run_contacts(query.as_deref(), limit, cli.json);
+    }
 
     let all_accounts = account::load_all(&cfg)?;
     let conn_timeout = cli.timeout.unwrap_or(Duration::from_secs(cfg.timeout_secs));
@@ -96,10 +99,10 @@ async fn run(cli: Cli) -> Result<i32> {
         return modes::list::run(&cfg, &selected, &engine, &cli.filter, &query, cli.num, conn_timeout, cli.json).await;
     }
     if let Some(Cmd::Send { rcpt, cc, bcc, title, body, attach, yes }) = cli.cmd {
-        return modes::send::run(&selected, &resolver, &cli.filter, rcpt, cc, bcc, title, body, attach, yes, conn_timeout, cli.json).await;
+        return modes::send::run(&selected, &engine, &cli.filter, rcpt, cc, bcc, title, body, attach, yes, conn_timeout, cli.json).await;
     }
     if let Some(Cmd::Attach { uid, folder, out }) = cli.cmd {
-        return modes::cache::run_attach(&selected, &resolver, uid, &folder, out, conn_timeout).await;
+        return modes::cache::run_attach(&selected, &engine, uid, &folder, out, conn_timeout).await;
     }
     if let Some(Cmd::Code) = cli.cmd {
         let watch_timeout = cli.timeout.unwrap_or(Duration::from_secs(cfg.watch_timeout_secs));

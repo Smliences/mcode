@@ -1,7 +1,9 @@
 //! 连接层：TCP（直连 / SOCKS5 / HTTP CONNECT）→ TLS / STARTTLS → 登录 → IMAP ID
 
+use std::collections::HashMap;
 use std::fmt;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_imap::{Client, Session};
@@ -9,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 
 use crate::account::provider::Tls;
-use crate::account::{Account, Proxy, ProxyKind};
+use crate::account::{Account, AuthMode, Proxy, ProxyKind};
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Io for T {}
@@ -40,11 +42,15 @@ pub fn friendly(acct: &Account, err: &anyhow::Error) -> FriendlyError {
     let short = if low.contains("unsafe login") {
         "网易拒绝登录：没有发送 IMAP ID 或授权码不对".to_string()
     } else if low.contains("authenticationfailed") || low.contains("login failed") || low.contains("invalid credentials") || low.contains("authentication failed") || low.contains("login fail") || low.contains("password error") || low.contains("[auth]") {
-        match acct.provider_name() {
-            "gmail" => "认证失败：应用专用密码失效或未开两步验证".into(),
-            "outlook" => "认证失败：Outlook 只能用 OAuth 登录".into(),
-            "qq" | "163" | "126" | "yeah" => "认证失败：授权码不对或 IMAP 未开启".into(),
-            _ => "认证失败：用户名或密码不对".into(),
+        if acct.auth == AuthMode::OAuth2 {
+            "OAuth2 认证失败：请重新运行 mcode account auth <id>".into()
+        } else {
+            match acct.provider_name() {
+                "gmail" => "认证失败：应用专用密码失效或未开两步验证".into(),
+                "outlook" => "认证失败：Outlook 请设 auth = \"oauth2\" 并运行 mcode account auth".into(),
+                "qq" | "163" | "126" | "yeah" => "认证失败：授权码不对或 IMAP 未开启".into(),
+                _ => "认证失败：用户名或密码不对".into(),
+            }
         }
     } else if low.contains("凭据") || low.contains(".env") || low.contains("环境变量里都没有") || low.contains("钥匙串") || low.contains("1password") || low.contains("cmd: 凭据") {
         format!("凭据读取失败：{}", err.root_cause())
@@ -147,11 +153,63 @@ fn base64(s: &str) -> String {
     base64_bytes(s.as_bytes())
 }
 
+static TLS_CONNECTOR: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
+
+fn shared_tls_connector() -> Result<&'static tokio_native_tls::TlsConnector> {
+    if let Some(c) = TLS_CONNECTOR.get() {
+        return Ok(c);
+    }
+    let raw = tokio_native_tls::native_tls::TlsConnector::builder().build().context("初始化 TLS")?;
+    let c = tokio_native_tls::TlsConnector::from(raw);
+    let _ = TLS_CONNECTOR.set(c);
+    TLS_CONNECTOR.get().ok_or_else(|| anyhow!("初始化全局 TLS Connector 失败"))
+}
+
 pub(crate) async fn tls_wrap(stream: Stream, host: &str) -> Result<Stream> {
-    let connector = tokio_native_tls::native_tls::TlsConnector::builder().build().context("初始化 TLS")?;
-    let connector = tokio_native_tls::TlsConnector::from(connector);
+    let connector = shared_tls_connector()?;
     let tls = connector.connect(host, stream).await.map_err(|e| anyhow!("TLS 握手失败：{e}"))?;
     Ok(Box::new(tls))
+}
+
+/// 轻量 IMAP 短连接池（每账号最多保活 1 条空闲连接，TTL 60 秒；写操作/切文件夹/拉全文免去重复握手）
+#[derive(Default)]
+pub struct SessionPool {
+    idle: Mutex<HashMap<String, (ImapSession, Instant)>>,
+}
+
+impl SessionPool {
+    const TTL: Duration = Duration::from_secs(60);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&self, account_id: &str) -> Option<ImapSession> {
+        let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let (sess, saved_at) = g.remove(account_id)?;
+        if saved_at.elapsed() < Self::TTL {
+            Some(sess)
+        } else {
+            None
+        }
+    }
+
+    /// 借出一条已验证健康的 IMAP 连接；若池空或连接已失效则自动新建连接
+    pub async fn checkout(&self, acct: &Account, password: &str, timeout: Duration) -> Result<ImapSession> {
+        if let Some(mut sess) = self.take(&acct.id) {
+            if matches!(tokio::time::timeout(Duration::from_secs(3), sess.noop()).await, Ok(Ok(()))) {
+                return Ok(sess);
+            }
+        }
+        connect_timeout(acct, password, timeout).await
+    }
+
+    /// 归还一条健康连接供后续 60 秒内复用
+    pub fn checkin(&self, account_id: &str, sess: ImapSession) {
+        let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, (_, t)| t.elapsed() < Self::TTL);
+        g.insert(account_id.to_string(), (sess, Instant::now()));
+    }
 }
 
 /// 明文阶段手动完成 STARTTLS（问候 → STARTTLS → OK）
@@ -179,7 +237,19 @@ async fn starttls(stream: Stream, host: &str) -> Result<Stream> {
     tls_wrap(stream, host).await
 }
 
-/// 建立已登录会话（不含超时，调用方包 timeout）
+struct XOAuth2Auth {
+    payload: String,
+}
+
+impl async_imap::Authenticator for XOAuth2Auth {
+    type Response = String;
+
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        self.payload.clone()
+    }
+}
+
+/// 建立已登录会话（不含超时，调用方包 timeout）；OAuth2 账号的 `password` 参数为 access_token。
 pub async fn connect(acct: &Account, password: &str) -> Result<ImapSession> {
     let tcp = tcp_connect(acct).await?;
     let (stream, read_greeting) = match acct.tls {
@@ -195,7 +265,16 @@ pub async fn connect(acct: &Account, password: &str) -> Result<ImapSession> {
             None => bail!("服务器没有发送问候就关闭了连接"),
         }
     }
-    let mut session = client.login(&acct.login, password).await.map_err(|(e, _)| anyhow!("登录失败：{e}"))?;
+    let mut session = match acct.auth {
+        AuthMode::Password => client.login(&acct.login, password).await.map_err(|(e, _)| anyhow!("登录失败：{e}"))?,
+        AuthMode::OAuth2 => {
+            let auth = XOAuth2Auth { payload: crate::oauth::xoauth2_raw(&acct.login, password) };
+            client
+                .authenticate("XOAUTH2", auth)
+                .await
+                .map_err(|(e, _)| anyhow!("XOAUTH2 登录失败：{e}"))?
+        }
+    };
     if acct.imap_id {
         session
             .id([("name", Some("mcode")), ("version", Some(env!("CARGO_PKG_VERSION"))), ("vendor", Some("mcode")), ("support-email", Some(acct.email.as_str()))])

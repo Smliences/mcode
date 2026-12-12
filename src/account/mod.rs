@@ -54,6 +54,12 @@ impl Proxy {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    Password,
+    OAuth2,
+}
+
 #[derive(Debug, Clone)]
 pub struct Account {
     pub id: String,
@@ -72,6 +78,11 @@ pub struct Account {
     /// None 表示自动：INBOX + 垃圾箱
     pub folders: Option<Vec<String>>,
     pub password: SecretRef,
+    pub auth: AuthMode,
+    pub oauth_client_id: Option<String>,
+    pub oauth_tenant: Option<String>,
+    pub signature: Option<String>,
+    pub append_sent: bool,
     pub groups: Vec<String>,
     pub enabled: bool,
     pub color: Option<String>,
@@ -89,7 +100,7 @@ impl Account {
             (None, None) => bail!("账号 {} 无法识别服务商，请填写 host 或 provider", c.id),
         };
         let tls = match &c.tls {
-            Some(t) => Tls::parse(t).unwrap(),
+            Some(t) => Tls::parse(t).ok_or_else(|| anyhow!("账号 {} 的 tls 无效：{t}", c.id))?,
             None => prov.map(|p| p.tls).unwrap_or(Tls::Implicit),
         };
         let port = c.port.or(prov.map(|p| p.port)).unwrap_or(match tls {
@@ -108,7 +119,7 @@ impl Account {
             }
         };
         let smtp_tls = match &c.smtp_tls {
-            Some(t) => Tls::parse(t).unwrap(),
+            Some(t) => Tls::parse(t).ok_or_else(|| anyhow!("账号 {} 的 smtp_tls 无效：{t}", c.id))?,
             None => prov.map(|p| p.smtp_tls).unwrap_or(Tls::Implicit),
         };
         let smtp_port = c.smtp_port.or(prov.map(|p| p.smtp_port)).unwrap_or(match smtp_tls {
@@ -134,6 +145,18 @@ impl Account {
             }
             Some(url) => Some(Proxy::parse(url)?),
         };
+        let auth = if c.auth.as_deref().map(|s| s.eq_ignore_ascii_case("oauth2")).unwrap_or(false)
+            || c.password.trim().eq_ignore_ascii_case("oauth2")
+        {
+            AuthMode::OAuth2
+        } else {
+            AuthMode::Password
+        };
+        let password = if auth == AuthMode::OAuth2 && c.password.trim().is_empty() {
+            SecretRef::OAuth2
+        } else {
+            SecretRef::parse(&c.password)?
+        };
         Ok(Account {
             id: c.id.clone(),
             email: c.email.clone(),
@@ -149,7 +172,12 @@ impl Account {
             proxy,
             imap_id: c.imap_id.or(prov.map(|p| p.imap_id)).unwrap_or(false),
             folders: c.folders.clone(),
-            password: SecretRef::parse(&c.password)?,
+            password,
+            auth,
+            oauth_client_id: c.oauth_client_id.clone(),
+            oauth_tenant: c.oauth_tenant.clone(),
+            signature: c.signature.clone(),
+            append_sent: c.append_sent.unwrap_or(cfg.append_sent),
             groups: c.groups.clone(),
             enabled: c.enabled.unwrap_or(true),
             color: c.color.clone(),

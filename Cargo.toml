@@ -1,6 +1,6 @@
 [package]
 name = "mcode"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "多邮箱并发看信、自动提取验证码与收发邮件的极速 Rust TUI/CLI 客户端"
 license = "MIT"
@@ -20,7 +20,7 @@ tokio-socks = "0.5"
 mail-parser = "0.9"
 html2text = "0.12"
 ratatui = "0.29"
-crossterm = "0.28"
+crossterm = { version = "0.28", features = ["event-stream"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,3 +40,8 @@ opt-level = 3
 lto = "thin"
 strip = true
 panic = "abort"
+
+[profile.fast]
+inherits = "dev"
+opt-level = 1
+incremental = true

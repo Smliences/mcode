@@ -128,7 +128,12 @@ pub async fn run_doctor(cfg_path: &Path, timeout: Duration, proxy_cli: Option<&s
             println!("  - {:<12} {:<26} （已停用）", a.id, a.email);
             continue;
         }
-        if let Err(e) = resolver.resolve(&a.password) {
+        if a.auth == crate::account::AuthMode::OAuth2 {
+            if let Err(e) = crate::oauth::load_token(&a.id) {
+                println!("  \x1b[31m✗\x1b[0m {:<12} OAuth2 未授权：{}", a.id, e);
+                problems += 1;
+            }
+        } else if let Err(e) = resolver.resolve(&a.password) {
             println!("  \x1b[31m✗\x1b[0m {:<12} 凭据无法解析：{}", a.id, e);
             problems += 1;
         }

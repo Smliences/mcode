@@ -364,6 +364,7 @@ checksum = "829d955a0bb380ef178a640b91779e3987da38c9aea133b20614cfed8cdea9c6"
 dependencies = [
  "bitflags",
  "crossterm_winapi",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 0.38.44",
@@ -955,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "mcode"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-imap",

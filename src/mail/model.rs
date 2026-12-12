@@ -180,18 +180,25 @@ pub struct Mail {
     pub uid: u32,
     pub uidvalidity: u32,
     pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
     pub date: DateTime<Local>,
     pub from: Address,
     pub to: Vec<Address>,
     pub subject: String,
     pub body: String,
+    /// 是否因 128KB 截断拉取而可能不完整（可按 L 拉取完整正文）
+    pub truncated: bool,
     /// 从 HTML 中提取的加粗/大字号文本片段（供验证码打分，不序列化）
     #[serde(skip)]
     pub emphasis: Vec<String>,
-    /// 原始 HTML（可选，供浏览器打开原文）
+    /// 原始 HTML（可选，供浏览器打开原文；缓存加载时延迟从 SQLite 读取）
     #[serde(skip)]
     pub raw_html: Option<String>,
-    /// 原始邮件头
+    /// 是否有 HTML 正文（用于在未加载 raw_html 到内存时判断）
+    #[serde(skip)]
+    pub has_html: bool,
+    /// 原始邮件头（缓存加载时延迟从 SQLite 读取）
     #[serde(skip)]
     pub raw_headers: String,
     pub links: Vec<Link>,
