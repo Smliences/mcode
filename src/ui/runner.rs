@@ -99,6 +99,10 @@ async fn event_loop(
 
     loop {
         if let Some((acct_idx, draft, draft_id)) = app.pending_editor.take() {
+            if acct_idx >= app.accounts.len() {
+                app.set_toast("账号已不存在，已取消编辑");
+                continue;
+            }
             // 释放异步终端流，把 TTY 完整交还给外部 $EDITOR
             drop(term_stream);
             if mouse_enabled {
