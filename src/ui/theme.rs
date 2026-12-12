@@ -1,39 +1,40 @@
-//! 配色：跟随终端默认背景，焦点框使用粗边框 + 反色标题胶囊，一眼区分当前窗口。
+//! 配色：克制中性，跟随终端默认背景；焦点框使用粗边框 + 反色标题胶囊。
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::BorderType;
 
-const PALETTE: &[Color] = &[
-    Color::Cyan,
-    Color::Green,
-    Color::Magenta,
-    Color::Blue,
-    Color::Yellow,
-    Color::LightCyan,
-    Color::LightGreen,
-    Color::LightMagenta,
-    Color::LightBlue,
-];
+fn parse_color(name: &str) -> Option<Color> {
+    match name.to_ascii_lowercase().as_str() {
+        "red" => Some(Color::Red),
+        "green" => Some(Color::Green),
+        "yellow" => Some(Color::Yellow),
+        "blue" => Some(Color::Blue),
+        "magenta" | "purple" => Some(Color::Magenta),
+        "cyan" => Some(Color::Cyan),
+        "white" => Some(Color::White),
+        "gray" | "grey" => Some(Color::DarkGray),
+        _ => None,
+    }
+}
 
-pub fn account_color(id: &str, configured: Option<&str>) -> Color {
-    if let Some(c) = configured {
-        match c.to_ascii_lowercase().as_str() {
-            "red" => return Color::Red,
-            "green" => return Color::Green,
-            "yellow" => return Color::Yellow,
-            "blue" => return Color::Blue,
-            "magenta" | "purple" => return Color::Magenta,
-            "cyan" => return Color::Cyan,
-            "white" => return Color::White,
-            "gray" | "grey" => return Color::DarkGray,
-            _ => {}
-        }
+/// 侧边栏账号名样式：默认用终端默认前景色，仅当用户在 config.toml 手动指定 color 时染色。
+pub fn account_style(configured: Option<&str>) -> Style {
+    match configured.and_then(parse_color) {
+        Some(c) => Style::default().fg(c),
+        None => Style::default(),
     }
-    let mut h = 5381usize;
-    for b in id.as_bytes() {
-        h = h.wrapping_mul(33).wrapping_add(*b as usize);
+}
+
+/// 邮件列表中的账号短标签样式：默认柔和暗灰不抢正文视觉，手动指定 color 时染色。
+pub fn account_tag_style(configured: Option<&str>) -> Style {
+    match configured.and_then(parse_color) {
+        Some(c) => Style::default().fg(c),
+        None => muted(),
     }
-    PALETTE[h % PALETTE.len()]
+}
+
+pub fn idle_active() -> Style {
+    Style::default().fg(Color::Cyan)
 }
 
 pub fn border(focused: bool) -> Style {

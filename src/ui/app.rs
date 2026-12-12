@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use crate::account::{all_groups, Account};
 use crate::cli::FilterArgs;
 use crate::config::Config;
-use crate::engine::{Engine, EngineEvent};
+use crate::engine::{Engine, EngineEvent, IdleStatus};
 use crate::imap::sync::{FetchOptions, FolderCursor};
 use crate::mail::{FolderInfo, FolderKind, Mail};
 use crate::modes::list::Query;
@@ -113,6 +113,10 @@ pub struct App {
     pub cursors: HashMap<String, HashMap<String, FolderCursor>>,
     pub folders_by_account: HashMap<String, Vec<FolderInfo>>,
     pub statuses: HashMap<String, AccountStatus>,
+    pub idle_states: HashMap<String, IdleStatus>,
+    synced_once: HashSet<String>,
+    idle_started: HashSet<String>,
+    idle_handles: Vec<tokio::task::JoinHandle<()>>,
 
     /// 缓存排序筛选后的可见邮件索引 (account_id, index_in_vec)
     visible_cache: Vec<(String, usize)>,
@@ -240,6 +244,10 @@ impl App {
             cursors,
             folders_by_account,
             statuses,
+            idle_states: HashMap::new(),
+            synced_once: HashSet::new(),
+            idle_started: HashSet::new(),
+            idle_handles: vec![],
             visible_cache: vec![],
             visible_dirty: true,
             active_filter: SidebarItem::All,
@@ -548,6 +556,20 @@ impl App {
         (ok, total, syncing)
     }
 
+    pub fn idle_active_count(&self) -> usize {
+        self.idle_states.values().filter(|&&s| s == IdleStatus::Active).count()
+    }
+
+    fn ensure_idle_started(&mut self, account_id: &str) {
+        if !self.cfg.idle || self.idle_started.contains(account_id) || self.idle_started.len() >= 8 {
+            return;
+        }
+        let Some(acct) = self.accounts.iter().find(|a| a.id == account_id).cloned() else { return };
+        self.idle_started.insert(account_id.to_string());
+        let handle = self.engine.spawn_idle_watcher_for(acct, self.conn_timeout, self.ev_tx.clone());
+        self.idle_handles.push(handle);
+    }
+
     pub fn is_code_expired(&self, mail: &Mail) -> bool {
         let cutoff = Local::now() - chrono::Duration::minutes(self.cfg.code_max_age_mins);
         mail.date < cutoff
@@ -565,15 +587,24 @@ impl App {
 
                 let prev_uids = self.max_uids.get(&account).cloned().unwrap_or_default();
                 let was_watching = self.watching && !prev_uids.is_empty();
+                let notify_ready = self.synced_once.contains(&account);
 
                 let entry = self.mails_by_account.entry(account.clone()).or_default();
                 let mut new_code_mail: Option<Mail> = None;
+                let mut newly_arrived: Vec<Mail> = Vec::new();
 
                 if merge_mode || !entry.is_empty() {
                     for m in mails {
                         if let Some(pos) = entry.iter().position(|x| x.folder_raw == m.folder_raw && x.uid == m.uid) {
                             entry[pos] = m;
                         } else {
+                            let is_newer = prev_uids
+                                .get(&m.folder_raw)
+                                .map(|&prev| m.uid > prev)
+                                .unwrap_or(m.folder == FolderKind::Inbox && m.uid > 0);
+                            if notify_ready && is_newer {
+                                newly_arrived.push(m.clone());
+                            }
                             if was_watching && new_code_mail.is_none() && m.top_code().is_some() {
                                 new_code_mail = Some(m.clone());
                             }
@@ -599,10 +630,38 @@ impl App {
                         sys::schedule_clipboard_clear(code.to_string(), self.cfg.clipboard_clear_secs);
                         sys::ring_bell();
                         if self.cfg.notify {
-                            sys::notify(&format!("mcode · {}", m.display_sender()), &format!("新验证码：{code}（已复制）"));
+                            sys::notify_full(
+                                &format!("mcode · {}", m.account),
+                                Some(m.display_sender()),
+                                &format!("新验证码：{code}（已复制）"),
+                                Some("Glass"),
+                            );
                         }
                         self.set_toast(format!("收到新码 {code}（{}）已复制", m.display_sender()));
                         self.watching = false;
+                    }
+                } else if !newly_arrived.is_empty() {
+                    newly_arrived.sort_by(|a, b| b.date.cmp(&a.date));
+                    let latest = &newly_arrived[0];
+                    let sender = latest.display_sender();
+                    let subj_short: String = latest.subject.chars().take(32).collect();
+                    let code_hint = latest.top_code().map(|c| format!(" [{c}]")).unwrap_or_default();
+                    let toast_msg = if newly_arrived.len() == 1 {
+                        format!("新邮件 [{account}] {sender}：{subj_short}{code_hint}")
+                    } else {
+                        format!("收到 {} 封新邮件 · [{account}] {sender}：{subj_short}{code_hint}", newly_arrived.len())
+                    };
+                    self.set_toast(toast_msg);
+                    if self.cfg.notify {
+                        let (sub, body) = if newly_arrived.len() == 1 {
+                            (sender.to_string(), format!("{subj_short}{code_hint}"))
+                        } else {
+                            (
+                                format!("收到 {} 封新邮件", newly_arrived.len()),
+                                format!("{sender}：{subj_short}{code_hint}"),
+                            )
+                        };
+                        sys::notify_full(&format!("mcode · {account}"), Some(&sub), &body, Some("Glass"));
                     }
                 }
 
@@ -638,6 +697,8 @@ impl App {
                     }
                 } else {
                     self.showing_cached = false;
+                    self.synced_once.insert(account.clone());
+                    self.ensure_idle_started(&account);
                     self.statuses.insert(account, AccountStatus::Ok { elapsed_ms: elapsed.as_millis(), count });
                     if self.summary_counts().2 == 0 {
                         if let Some(st) = self.sync_started_at.take() {
@@ -705,6 +766,9 @@ impl App {
             }
             EngineEvent::IdlePoke(account) => {
                 self.trigger_single_account_sync(&account);
+            }
+            EngineEvent::IdleStatusChanged { account, status } => {
+                self.idle_states.insert(account, status);
             }
         }
     }
@@ -1646,13 +1710,6 @@ pub async fn run(
     let mut app = App::new(cfg, accounts, engine, cli_filter, fetch_num, conn_timeout);
     app.trigger_sync(false);
 
-    // 后台启动 IMAP IDLE 实时推送监听（支持 IDLE 的服务器 <1s 推送新邮件）
-    let idle_handles = if app.cfg.idle {
-        app.engine.spawn_idle_watchers(&app.accounts, app.conn_timeout, app.ev_tx.clone())
-    } else {
-        vec![]
-    };
-
     let (in_tx, in_rx) = mpsc::unbounded_channel::<Event>();
     let paused = Arc::new(AtomicBool::new(false));
     let in_poll = Arc::new(AtomicBool::new(false));
@@ -1682,7 +1739,7 @@ pub async fn run(
 
     let res = event_loop(&mut terminal, &mut app, in_rx, &paused, &in_poll).await;
 
-    for h in idle_handles {
+    for h in app.idle_handles.drain(..) {
         h.abort();
     }
     if let Some(db) = app.engine.cache() {

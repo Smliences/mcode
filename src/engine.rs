@@ -17,6 +17,16 @@ use crate::mail::{FolderInfo, FolderKind, Mail};
 use crate::secret::Resolver;
 use crate::store::{CacheDb, SyncStateRow};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleStatus {
+    /// 已连接服务器并处于 IDLE 实时推送监听中
+    Active,
+    /// 未连上或断线重连中
+    Inactive,
+    /// 服务器不支持 IDLE（走定时刷新）
+    Unsupported,
+}
+
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     SyncStarted(String),
@@ -72,6 +82,11 @@ pub enum EngineEvent {
     },
     /// IDLE 推送检测到某账号有新邮件，通知 TUI 立刻增量拉取该账号
     IdlePoke(String),
+    /// IDLE 连接状态变化（用于侧边栏实时显示 ⚡ 状态）
+    IdleStatusChanged {
+        account: String,
+        status: IdleStatus,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -659,47 +674,56 @@ impl Engine {
         });
     }
 
-    /// 为最多 8 个账号启动后台 IMAP IDLE 实时推送监听（支持 IDLE 的服务器 <1s 推送新邮件）
-    pub fn spawn_idle_watchers(
+    /// 为单个账号立刻启动后台 IMAP IDLE 实时推送监听（不再硬等待；首屏同步完成后调用）
+    pub fn spawn_idle_watcher_for(
         self: &Arc<Self>,
-        accounts: &[Account],
+        acct: Account,
         conn_timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
-    ) -> Vec<tokio::task::JoinHandle<()>> {
-        let mut handles = Vec::new();
-        for acct in accounts.iter().take(8).cloned() {
-            let engine = Arc::clone(self);
-            let tx = tx.clone();
-            handles.push(tokio::spawn(async move {
-                // 等首屏同步稳定后再建立 IDLE，避免和首屏争带宽
-                tokio::time::sleep(Duration::from_secs(6)).await;
-                let mut retry_delay = Duration::from_secs(15);
-                loop {
-                    let Ok(pw) = engine.resolver.resolve(&acct.password) else { break };
-                    match wait_idle_once(&acct, &pw, conn_timeout, Duration::from_secs(480)).await {
-                        Ok(IdleOutcome::Changed) => {
-                            retry_delay = Duration::from_secs(15);
-                            if tx.send(EngineEvent::IdlePoke(acct.id.clone())).is_err() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_secs(2)).await;
-                        }
-                        Ok(IdleOutcome::Timeout) => {
-                            retry_delay = Duration::from_secs(15);
-                        }
-                        Ok(IdleOutcome::Unsupported) => {
-                            // 服务器不支持 IDLE（如 163），交给定时刷新/轮询，不再空转
+    ) -> tokio::task::JoinHandle<()> {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut retry_delay = Duration::from_secs(10);
+            loop {
+                let Ok(pw) = engine.resolver.resolve(&acct.password) else { break };
+                let tx_on = tx.clone();
+                let acct_id = acct.id.clone();
+                let res = wait_idle_once(&acct, &pw, conn_timeout, Duration::from_secs(300), move || {
+                    let _ = tx_on.send(EngineEvent::IdleStatusChanged {
+                        account: acct_id,
+                        status: IdleStatus::Active,
+                    });
+                })
+                .await;
+                match res {
+                    Ok(IdleOutcome::Changed) => {
+                        retry_delay = Duration::from_secs(10);
+                        if tx.send(EngineEvent::IdlePoke(acct.id.clone())).is_err() {
                             break;
                         }
-                        Err(_) => {
-                            tokio::time::sleep(retry_delay).await;
-                            retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
-                        }
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Ok(IdleOutcome::Timeout) => {
+                        retry_delay = Duration::from_secs(10);
+                    }
+                    Ok(IdleOutcome::Unsupported) => {
+                        let _ = tx.send(EngineEvent::IdleStatusChanged {
+                            account: acct.id.clone(),
+                            status: IdleStatus::Unsupported,
+                        });
+                        break;
+                    }
+                    Err(_) => {
+                        let _ = tx.send(EngineEvent::IdleStatusChanged {
+                            account: acct.id.clone(),
+                            status: IdleStatus::Inactive,
+                        });
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
                     }
                 }
-            }));
-        }
-        handles
+            }
+        })
     }
 
     /// 一次性同步并汇总结果（供 -c / -l / list / watch 使用）

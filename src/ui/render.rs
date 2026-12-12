@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::app::{AccountStatus, App, ConfirmAction, Focus, FolderView, SidebarItem};
 use super::theme;
+use crate::engine::IdleStatus;
 use crate::mail::Mail;
 
 pub fn draw(f: &mut Frame, app: &mut App) {
@@ -62,6 +63,10 @@ fn draw_topbar(f: &mut Frame, app: &App, area: Rect) {
     }
     if app.showing_cached {
         spans.push(Span::styled(" [缓存]", Style::default().fg(Color::Cyan)));
+    }
+    let idle_cnt = app.idle_active_count();
+    if idle_cnt > 0 {
+        spans.push(Span::styled(format!(" ⚡{idle_cnt}"), theme::idle_active()));
     }
     if app.sending_pending > 0 {
         spans.push(Span::styled(
@@ -166,9 +171,11 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             }
             SidebarItem::Account { id, .. } => {
                 let acct = app.accounts.iter().find(|a| &a.id == id);
-                let col = theme::account_color(id, acct.and_then(|a| a.color.as_deref()));
+                let name_style = theme::account_style(acct.and_then(|a| a.color.as_deref()));
+                let is_idle = app.idle_states.get(id) == Some(&IdleStatus::Active);
                 let (sym, sym_style) = match app.statuses.get(id) {
-                    Some(AccountStatus::Ok { .. }) => ("✓", theme::ok()),
+                    Some(AccountStatus::Ok { .. }) if is_idle => ("⚡", theme::idle_active()),
+                    Some(AccountStatus::Ok { .. }) => ("✓", theme::muted()),
                     Some(AccountStatus::Err { .. }) => ("✗", theme::err()),
                     Some(AccountStatus::Syncing) => (spinner, Style::default().fg(Color::Yellow)),
                     _ => ("·", theme::muted()),
@@ -179,7 +186,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     Span::raw("  "),
                     Span::styled(sym, sym_style),
                     Span::raw(" "),
-                    Span::styled(truncate_width(id, 11), Style::default().fg(col)),
+                    Span::styled(truncate_width(id, 11), name_style),
                     Span::styled(u, Style::default().fg(Color::Cyan)),
                 ]))
             }
@@ -273,7 +280,7 @@ fn mail_row(app: &App, m: &Mail, width: usize) -> ListItem<'static> {
     };
 
     let acct = app.accounts.iter().find(|a| a.id == m.account);
-    let col = theme::account_color(&m.account, acct.and_then(|a| a.color.as_deref()));
+    let acct_style = theme::account_tag_style(acct.and_then(|a| a.color.as_deref()));
 
     let time_str = if m.date.date_naive() == Local::now().date_naive() {
         m.date.format("%H:%M").to_string()
@@ -311,7 +318,7 @@ fn mail_row(app: &App, m: &Mail, width: usize) -> ListItem<'static> {
     let mut spans = vec![
         dot,
         Span::raw(" "),
-        Span::styled(acct_s, Style::default().fg(col)),
+        Span::styled(acct_s, acct_style),
         Span::raw(" "),
         Span::styled(time_str, theme::muted()),
         Span::raw(" "),
@@ -530,6 +537,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         Line::from("  /                 本地 + FTS5 瞬搜        Ctrl-s 服务端 IMAP SEARCH 搜旧信"),
         Line::from("  下拉到底 / +      加载更早邮件            r/R  增量刷新 / 强制全量刷新"),
         Line::from("  u / C / w         仅未读 / 仅验证码 / 等新码  s 原始头  ? 帮助  q 退出"),
+        Line::from("  侧栏图标          ⚡ IDLE实时推送在线  ✓ 定时刷新  ✗ 同步失败"),
     ];
 
     let p = Paragraph::new(lines)

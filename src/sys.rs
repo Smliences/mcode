@@ -42,9 +42,27 @@ pub fn schedule_clipboard_clear(expected: String, secs: u64) {
 }
 
 pub fn notify(title: &str, body: &str) {
-    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title));
-    let _ = Command::new("osascript").args(["-e", &script]).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    notify_full(title, None, body, Some("Glass"));
+}
+
+pub fn notify_full(title: &str, subtitle: Option<&str>, body: &str, sound: Option<&str>) {
+    let esc = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], " ")
+    };
+    let mut script = format!("display notification \"{}\" with title \"{}\"", esc(body), esc(title));
+    if let Some(sub) = subtitle.filter(|s| !s.trim().is_empty()) {
+        script.push_str(&format!(" subtitle \"{}\"", esc(sub)));
+    }
+    if let Some(snd) = sound.filter(|s| !s.trim().is_empty()) {
+        script.push_str(&format!(" sound name \"{}\"", esc(snd)));
+    }
+    let _ = Command::new("osascript")
+        .args(["-e", &script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 pub fn open_url(url: &str) -> Result<()> {

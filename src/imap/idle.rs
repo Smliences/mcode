@@ -18,8 +18,18 @@ pub enum IdleOutcome {
     Unsupported,
 }
 
-/// 建立一条独立 IDLE 连接等待最多 `wait_for`（建议 ≤ 10 分钟保活）
-pub async fn wait_idle_once(acct: &Account, password: &str, conn_timeout: Duration, wait_for: Duration) -> Result<IdleOutcome> {
+/// 建立一条独立 IDLE 连接等待最多 `wait_for`（建议 ≤ 10 分钟保活）。
+/// 当服务器确认进入 IDLE 监听状态后会立刻触发 `on_active` 回调。
+pub async fn wait_idle_once<F>(
+    acct: &Account,
+    password: &str,
+    conn_timeout: Duration,
+    wait_for: Duration,
+    on_active: F,
+) -> Result<IdleOutcome>
+where
+    F: FnOnce(),
+{
     let mut session = match tokio::time::timeout(conn_timeout, connect(acct, password)).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(e),
@@ -35,6 +45,7 @@ pub async fn wait_idle_once(acct: &Account, password: &str, conn_timeout: Durati
     session.examine("INBOX").await?;
     let mut handle = session.idle();
     handle.init().await?;
+    on_active();
     let (fut, _stop) = handle.wait_with_timeout(wait_for);
     let resp = fut.await?;
     let mut session = handle.done().await?;
