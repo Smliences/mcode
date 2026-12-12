@@ -49,6 +49,14 @@ pub struct Cli {
     #[arg(long, global = true, value_parser = parse_duration)]
     pub timeout: Option<std::time::Duration>,
 
+    /// 临时启用代理（不带值使用配置里的默认代理，或传 socks5://127.0.0.1:7890）
+    #[arg(long, global = true, num_args = 0..=1, default_missing_value = "default", conflicts_with = "no_proxy")]
+    pub proxy: Option<String>,
+
+    /// 临时禁用代理（全部账号强制直连）
+    #[arg(long = "no-proxy", global = true)]
+    pub no_proxy: bool,
+
     /// 调试日志写到 ~/.local/state/mcode/mcode.log
     #[arg(short = 'v', long, global = true)]
     pub verbose: bool,

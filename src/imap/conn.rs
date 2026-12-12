@@ -46,7 +46,7 @@ pub fn friendly(acct: &Account, err: &anyhow::Error) -> FriendlyError {
             "qq" | "163" | "126" | "yeah" => "认证失败：授权码不对或 IMAP 未开启".into(),
             _ => "认证失败：用户名或密码不对".into(),
         }
-    } else if low.contains("凭据") || low.contains("api.env") || low.contains("钥匙串") || low.contains("1password") || low.contains("cmd: 凭据") {
+    } else if low.contains("凭据") || low.contains(".env") || low.contains("环境变量里都没有") || low.contains("钥匙串") || low.contains("1password") || low.contains("cmd: 凭据") {
         format!("凭据读取失败：{}", err.root_cause())
     } else if low.contains("proxy") || low.contains("代理") {
         match &acct.proxy {

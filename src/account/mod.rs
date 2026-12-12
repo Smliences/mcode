@@ -116,7 +116,7 @@ impl Account {
             Tls::StartTls => 587,
             Tls::None => 25,
         });
-        let wants_proxy = prov.map(|p| p.proxy).unwrap_or(false);
+        let wants_proxy = cfg.proxy.enabled && prov.map(|p| p.proxy).unwrap_or(false);
         let proxy = match c.proxy.as_deref() {
             None | Some("default") => {
                 if wants_proxy && !cfg.proxy.default.is_empty() {
@@ -125,8 +125,13 @@ impl Account {
                     None
                 }
             }
-            Some("none") | Some("") => None,
-            Some("on") | Some("yes") => Some(Proxy::parse(&cfg.proxy.default)?),
+            Some("none") | Some("off") | Some("") => None,
+            Some("on") | Some("yes") => {
+                if cfg.proxy.default.is_empty() {
+                    bail!("账号 {} 开启了代理，但 [proxy].default 为空", c.id);
+                }
+                Some(Proxy::parse(&cfg.proxy.default)?)
+            }
             Some(url) => Some(Proxy::parse(url)?),
         };
         Ok(Account {
@@ -262,6 +267,10 @@ mod tests {
     }
 
     const T: &str = r#"
+[proxy]
+enabled = true
+default = "socks5://127.0.0.1:7890"
+
 [[account]]
 id = "qq"
 email = "1@qq.com"

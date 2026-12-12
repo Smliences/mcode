@@ -39,7 +39,7 @@ pub fn run_config(cmd: ConfigCmd, cfg_path: &Path) -> Result<i32> {
     }
 }
 
-pub async fn run_doctor(cfg_path: &Path, timeout: Duration) -> Result<i32> {
+pub async fn run_doctor(cfg_path: &Path, timeout: Duration, proxy_cli: Option<&str>, no_proxy: bool) -> Result<i32> {
     let mut problems = 0usize;
 
     // 1. 配置文件
@@ -49,7 +49,7 @@ pub async fn run_doctor(cfg_path: &Path, timeout: Duration) -> Result<i32> {
         println!("    运行 mcode account import aerc 或 mcode account add 初始化");
         return Ok(3);
     }
-    let cfg: Config = match config::load(cfg_path) {
+    let mut cfg: Config = match config::load(cfg_path) {
         Ok(c) => {
             println!("  \x1b[32m✓\x1b[0m {}（格式有效）", cfg_path.display());
             c
@@ -59,6 +59,17 @@ pub async fn run_doctor(cfg_path: &Path, timeout: Duration) -> Result<i32> {
             return Ok(3);
         }
     };
+    if no_proxy {
+        cfg.proxy.enabled = false;
+        for a in &mut cfg.accounts {
+            a.proxy = Some("none".into());
+        }
+    } else if let Some(p) = proxy_cli {
+        cfg.proxy.enabled = true;
+        if p != "default" && !p.is_empty() {
+            cfg.proxy.default = p.to_string();
+        }
+    }
     if let Some(w) = config::perm_warning(cfg_path) {
         println!("  \x1b[33m!\x1b[0m {w}");
         problems += 1;
@@ -78,9 +89,12 @@ pub async fn run_doctor(cfg_path: &Path, timeout: Duration) -> Result<i32> {
     }
 
     // 3. 代理端口连通性
-    println!("\n3. 默认代理");
-    if cfg.proxy.default.is_empty() {
-        println!("  - 未配置默认代理");
+    println!("\n3. 代理设置");
+    if !cfg.proxy.enabled {
+        println!("  - 代理未启用（直连模式；如需代理请在 [proxy] 设 enabled = true 或传 --proxy）");
+    } else if cfg.proxy.default.is_empty() {
+        println!("  \x1b[33m!\x1b[0m proxy.enabled = true 但 default 为空");
+        problems += 1;
     } else {
         match Proxy::parse(&cfg.proxy.default) {
             Ok(p) => {

@@ -113,7 +113,7 @@ mcode account export --format csv     # 导出（只导出凭据引用，不导�
 
 | 写法 | 来源 | 说明 |
 |---|---|---|
-| `env:QQ_MAIL_AUTH_CODE` | `env_file`（默认 `~/api.env`），再找进程环境变量 | 兼容现在的用法 |
+| `env:QQ_MAIL_AUTH_CODE` | `env_file`（默认 `~/.config/mcode/.env`），再找进程环境变量 | 独立管理邮箱授权码 |
 | `op://Private/qq.com (10001@qq.com)/imap_auth_code` | 1Password CLI `op read` | 一次启动内只解锁一次 |
 | `keychain:mcode/g-95` | macOS 钥匙串（`security find-generic-password`） | `mcode account add` 可以直接存进去 |
 | `cmd:pass show mail/g-95` | 执行任意命令取标准输出 | 兜底 |
@@ -127,7 +127,7 @@ mcode account export --format csv     # 导出（只导出凭据引用，不导�
 
 ### 3.3 和现有环境的对接
 
-现有 6 个邮箱用 `mcode account import aerc` 一次导入，密码引用自动对应 `~/api.env` 里已有的变量：
+现有 6 个邮箱用 `mcode account import aerc` 一次导入，密码引用自动对应 `~/.config/mcode/.env` 里已有的变量：
 
 | id | 邮箱 | 凭据引用 |
 |---|---|---|
