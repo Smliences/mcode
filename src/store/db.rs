@@ -1,0 +1,591 @@
+//! SQLite 本地缓存（WAL + FTS5）：存邮件、同步游标、文件夹列表与本地草稿。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use chrono::{Local, TimeZone};
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::mail::{Address, AttachmentMeta, FolderInfo, FolderKind, Link, Mail, Scored};
+use crate::smtp::OutgoingMail;
+
+#[derive(Debug, Clone, Default)]
+pub struct SyncStateRow {
+    pub uidvalidity: u32,
+    pub min_seq: u32,
+    pub max_uid: u32,
+    pub exists_count: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SavedDraft {
+    pub id: i64,
+    pub account: String,
+    pub mail: OutgoingMail,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CacheStats {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub total_mails: usize,
+    pub drafts: usize,
+    pub per_account: Vec<(String, usize)>,
+}
+
+pub struct CacheDb {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl CacheDb {
+    pub fn open_default() -> Result<Self> {
+        let dir = crate::config::data_dir();
+        std::fs::create_dir_all(&dir).with_context(|| format!("创建缓存目录 {}", dir.display()))?;
+        Self::open(&dir.join("cache.db"))
+    }
+
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("打开 SQLite {}", path.display()))?;
+        crate::config::chmod600(path);
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS mails (
+                rowid_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+                account       TEXT NOT NULL,
+                folder_raw    TEXT NOT NULL,
+                folder_kind   TEXT NOT NULL,
+                uid           INTEGER NOT NULL,
+                uidvalidity   INTEGER NOT NULL,
+                message_id    TEXT,
+                date_ts       INTEGER NOT NULL,
+                from_name     TEXT,
+                from_email    TEXT NOT NULL,
+                to_json       TEXT NOT NULL,
+                subject       TEXT NOT NULL,
+                body          TEXT NOT NULL,
+                raw_html      TEXT,
+                raw_headers   TEXT NOT NULL,
+                links_json    TEXT NOT NULL,
+                att_json      TEXT NOT NULL,
+                unread        INTEGER NOT NULL,
+                flagged       INTEGER NOT NULL DEFAULT 0,
+                service       TEXT,
+                codes_json    TEXT NOT NULL,
+                vlink_json    TEXT,
+                UNIQUE(account, folder_raw, uid)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mails_acct_date ON mails(account, date_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_mails_folder ON mails(account, folder_raw, uid);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS mails_fts USING fts5(
+                subject, body, from_email, from_name, service,
+                content='mails', content_rowid='rowid_id'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS mails_ai AFTER INSERT ON mails BEGIN
+                INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+            END;
+            CREATE TRIGGER IF NOT EXISTS mails_ad AFTER DELETE ON mails BEGIN
+                INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+            END;
+            CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE ON mails BEGIN
+                INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+                INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+            END;
+
+            CREATE TABLE IF NOT EXISTS sync_state (
+                account       TEXT NOT NULL,
+                folder_raw    TEXT NOT NULL,
+                uidvalidity   INTEGER NOT NULL,
+                min_seq       INTEGER NOT NULL,
+                max_uid       INTEGER NOT NULL,
+                exists_count  INTEGER NOT NULL,
+                updated_at    INTEGER NOT NULL,
+                PRIMARY KEY(account, folder_raw)
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                account       TEXT NOT NULL,
+                raw_name      TEXT NOT NULL,
+                display_name  TEXT NOT NULL,
+                kind          TEXT NOT NULL,
+                PRIMARY KEY(account, raw_name)
+            );
+
+            CREATE TABLE IF NOT EXISTS drafts (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                account       TEXT NOT NULL,
+                to_json       TEXT NOT NULL,
+                cc_json       TEXT NOT NULL,
+                bcc_json      TEXT NOT NULL,
+                subject       TEXT NOT NULL,
+                body          TEXT NOT NULL,
+                att_json      TEXT NOT NULL,
+                in_reply_to   TEXT,
+                updated_at    INTEGER NOT NULL
+            );
+            "#,
+        )?;
+        Ok(CacheDb { path: path.to_path_buf(), conn: Mutex::new(conn) })
+    }
+
+    /// 批量写入/更新邮件
+    pub fn upsert_mails(&self, mails: &[Mail]) -> Result<()> {
+        if mails.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                r#"
+                INSERT INTO mails (
+                    account, folder_raw, folder_kind, uid, uidvalidity, message_id,
+                    date_ts, from_name, from_email, to_json, subject, body,
+                    raw_html, raw_headers, links_json, att_json,
+                    unread, flagged, service, codes_json, vlink_json
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                ON CONFLICT(account, folder_raw, uid) DO UPDATE SET
+                    folder_kind = excluded.folder_kind,
+                    uidvalidity = excluded.uidvalidity,
+                    unread      = excluded.unread,
+                    flagged     = excluded.flagged,
+                    subject     = excluded.subject,
+                    body        = CASE WHEN length(excluded.body) > 0 THEN excluded.body ELSE mails.body END,
+                    raw_html    = COALESCE(excluded.raw_html, mails.raw_html),
+                    codes_json  = excluded.codes_json,
+                    vlink_json  = excluded.vlink_json
+                "#,
+            )?;
+            for m in mails {
+                // 缓存正文限制在 64KB，避免巨大邮件把 cache.db 撑大
+                let body_trim: String = m.body.chars().take(65536).collect();
+                let html_trim = m.raw_html.as_ref().map(|h| h.chars().take(131072).collect::<String>());
+                stmt.execute(params![
+                    m.account,
+                    m.folder_raw,
+                    m.folder.to_db_str(),
+                    m.uid,
+                    m.uidvalidity,
+                    m.message_id,
+                    m.date.timestamp(),
+                    m.from.name,
+                    m.from.email,
+                    serde_json::to_string(&m.to)?,
+                    m.subject,
+                    body_trim,
+                    html_trim,
+                    m.raw_headers,
+                    serde_json::to_string(&m.links)?,
+                    serde_json::to_string(&m.attachments)?,
+                    m.unread as i32,
+                    m.flagged as i32,
+                    m.service,
+                    serde_json::to_string(&m.codes)?,
+                    m.verify_link.as_ref().map(serde_json::to_string).transpose()?,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 加载指定账号的缓存邮件（用于 TUI 秒开；folder_filter 为 None 时加载 INBOX + Spam）
+    pub fn load_mails(&self, account: &str, folder_filter: Option<&str>, limit: usize) -> Result<Vec<Mail>> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(fraw) = folder_filter {
+            let mut stmt = conn.prepare(
+                "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
+                        from_name, from_email, to_json, subject, body, raw_html, raw_headers,
+                        links_json, att_json, unread, flagged, service, codes_json, vlink_json
+                 FROM mails WHERE account = ?1 AND folder_raw = ?2
+                 ORDER BY date_ts DESC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![account, fraw, limit as i64], row_to_mail)?;
+            for r in rows {
+                if let Ok(m) = r {
+                    out.push(m);
+                }
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
+                        from_name, from_email, to_json, subject, body, raw_html, raw_headers,
+                        links_json, att_json, unread, flagged, service, codes_json, vlink_json
+                 FROM mails WHERE account = ?1 AND folder_kind IN ('inbox','spam')
+                 ORDER BY date_ts DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![account, limit as i64], row_to_mail)?;
+            for r in rows {
+                if let Ok(m) = r {
+                    out.push(m);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 本地 FTS5 全文检索（支持中英文关键词，返回匹配的邮件）
+    pub fn search_fts(&self, accounts: &[String], query: &str, limit: usize) -> Result<Vec<Mail>> {
+        let q = sanitize_fts5(query);
+        if q.is_empty() || accounts.is_empty() {
+            return Ok(vec![]);
+        }
+        let conn = self.conn.lock().unwrap();
+        let placeholders = (0..accounts.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT m.account, m.folder_raw, m.folder_kind, m.uid, m.uidvalidity, m.message_id, m.date_ts,
+                    m.from_name, m.from_email, m.to_json, m.subject, m.body, m.raw_html, m.raw_headers,
+                    m.links_json, m.att_json, m.unread, m.flagged, m.service, m.codes_json, m.vlink_json
+             FROM mails_fts f JOIN mails m ON m.rowid_id = f.rowid
+             WHERE mails_fts MATCH ?1 AND m.account IN ({placeholders})
+             ORDER BY m.date_ts DESC LIMIT ?{}",
+            accounts.len() + 2
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(accounts.len() + 2);
+        bind.push(rusqlite::types::Value::Text(q));
+        for a in accounts {
+            bind.push(rusqlite::types::Value::Text(a.clone()));
+        }
+        bind.push(rusqlite::types::Value::Integer(limit as i64));
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_mail)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// 更新同步游标
+    pub fn save_sync_state(&self, account: &str, folder_raw: &str, st: &SyncStateRow) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sync_state (account, folder_raw, uidvalidity, min_seq, max_uid, exists_count, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(account, folder_raw) DO UPDATE SET
+                uidvalidity = excluded.uidvalidity,
+                min_seq = CASE WHEN sync_state.uidvalidity = excluded.uidvalidity THEN MIN(sync_state.min_seq, excluded.min_seq) ELSE excluded.min_seq END,
+                max_uid = CASE WHEN sync_state.uidvalidity = excluded.uidvalidity THEN MAX(sync_state.max_uid, excluded.max_uid) ELSE excluded.max_uid END,
+                exists_count = excluded.exists_count,
+                updated_at = excluded.updated_at",
+            params![account, folder_raw, st.uidvalidity, st.min_seq, st.max_uid, st.exists_count, Local::now().timestamp()],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_sync_states(&self, account: &str) -> Result<HashMap<String, SyncStateRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT folder_raw, uidvalidity, min_seq, max_uid, exists_count FROM sync_state WHERE account = ?1")?;
+        let mut out = HashMap::new();
+        let rows = stmt.query_map(params![account], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SyncStateRow {
+                    uidvalidity: r.get(1)?,
+                    min_seq: r.get(2)?,
+                    max_uid: r.get(3)?,
+                    exists_count: r.get(4)?,
+                },
+            ))
+        })?;
+        for r in rows.flatten() {
+            out.insert(r.0, r.1);
+        }
+        Ok(out)
+    }
+
+    /// 清空某文件夹的旧缓存（当 UIDVALIDITY 变化时）
+    pub fn clear_folder(&self, account: &str, folder_raw: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2", params![account, folder_raw])?;
+        conn.execute("DELETE FROM sync_state WHERE account = ?1 AND folder_raw = ?2", params![account, folder_raw])?;
+        Ok(())
+    }
+
+    /// 更新缓存中单封或多封邮件的已读/标星标志
+    pub fn update_flags(&self, account: &str, folder_raw: &str, uid: u32, unread: Option<bool>, flagged: Option<bool>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(u) = unread {
+            conn.execute(
+                "UPDATE mails SET unread = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
+                params![u as i32, account, folder_raw, uid],
+            )?;
+        }
+        if let Some(f) = flagged {
+            conn.execute(
+                "UPDATE mails SET flagged = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
+                params![f as i32, account, folder_raw, uid],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 从缓存移除已删除/已移走的邮件
+    pub fn delete_cached_mail(&self, account: &str, folder_raw: &str, uid: u32) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
+            params![account, folder_raw, uid],
+        )?;
+        Ok(())
+    }
+
+    /// 缓存文件夹列表
+    pub fn save_folders(&self, account: &str, folders: &[FolderInfo]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM folders WHERE account = ?1", params![account])?;
+        {
+            let mut stmt = tx.prepare("INSERT INTO folders (account, raw_name, display_name, kind) VALUES (?1,?2,?3,?4)")?;
+            for f in folders {
+                stmt.execute(params![account, f.raw_name, f.display_name, f.kind.to_db_str()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_folders(&self, account: &str) -> Result<Vec<FolderInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT raw_name, display_name, kind FROM folders WHERE account = ?1")?;
+        let rows = stmt.query_map(params![account], |r| {
+            Ok(FolderInfo {
+                raw_name: r.get(0)?,
+                display_name: r.get(1)?,
+                kind: FolderKind::from_db_str(&r.get::<_, String>(2)?),
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// 本地草稿箱 CRUD
+    pub fn save_draft(&self, id: Option<i64>, account: &str, mail: &OutgoingMail) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let now = Local::now().timestamp();
+        let att: Vec<String> = mail.attachments.iter().map(|p| p.display().to_string()).collect();
+        if let Some(existing_id) = id {
+            conn.execute(
+                "UPDATE drafts SET account=?1, to_json=?2, cc_json=?3, bcc_json=?4, subject=?5, body=?6, att_json=?7, in_reply_to=?8, updated_at=?9 WHERE id=?10",
+                params![
+                    account,
+                    serde_json::to_string(&mail.to)?,
+                    serde_json::to_string(&mail.cc)?,
+                    serde_json::to_string(&mail.bcc)?,
+                    mail.subject,
+                    mail.body,
+                    serde_json::to_string(&att)?,
+                    mail.in_reply_to,
+                    now,
+                    existing_id
+                ],
+            )?;
+            Ok(existing_id)
+        } else {
+            conn.execute(
+                "INSERT INTO drafts (account, to_json, cc_json, bcc_json, subject, body, att_json, in_reply_to, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    account,
+                    serde_json::to_string(&mail.to)?,
+                    serde_json::to_string(&mail.cc)?,
+                    serde_json::to_string(&mail.bcc)?,
+                    mail.subject,
+                    mail.body,
+                    serde_json::to_string(&att)?,
+                    mail.in_reply_to,
+                    now
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        }
+    }
+
+    pub fn list_drafts(&self) -> Result<Vec<SavedDraft>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, account, to_json, cc_json, bcc_json, subject, body, att_json, in_reply_to, updated_at
+             FROM drafts ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let to: Vec<String> = serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default();
+            let cc: Vec<String> = serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
+            let bcc: Vec<String> = serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or_default();
+            let att_s: Vec<String> = serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default();
+            let in_reply_to: Option<String> = r.get(8)?;
+            Ok(SavedDraft {
+                id: r.get(0)?,
+                account: r.get(1)?,
+                mail: OutgoingMail {
+                    to,
+                    cc,
+                    bcc,
+                    subject: r.get(5)?,
+                    body: r.get(6)?,
+                    attachments: att_s.into_iter().map(PathBuf::from).collect(),
+                    in_reply_to: in_reply_to.clone(),
+                    references: in_reply_to,
+                },
+                updated_at: r.get(9)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn delete_draft(&self, id: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 清理过期和超出配额的缓存邮件
+    pub fn prune(&self, max_per_account: usize, max_days: i64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut removed = 0usize;
+        if max_days > 0 {
+            let cutoff = (Local::now() - chrono::Duration::days(max_days)).timestamp();
+            removed += conn.execute("DELETE FROM mails WHERE date_ts < ?1", params![cutoff])?;
+        }
+        if max_per_account > 0 {
+            let mut stmt = conn.prepare("SELECT DISTINCT account FROM mails")?;
+            let accts: Vec<String> = stmt.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
+            for a in accts {
+                removed += conn.execute(
+                    "DELETE FROM mails WHERE account = ?1 AND rowid_id NOT IN (
+                        SELECT rowid_id FROM mails WHERE account = ?1 ORDER BY date_ts DESC LIMIT ?2
+                     )",
+                    params![a, max_per_account as i64],
+                )?;
+            }
+        }
+        let _ = conn.execute_batch("PRAGMA optimize;");
+        Ok(removed)
+    }
+
+    pub fn clear_all(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("DELETE FROM mails; DELETE FROM sync_state; DELETE FROM folders; VACUUM;")?;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> Result<CacheStats> {
+        let conn = self.conn.lock().unwrap();
+        let total_mails: i64 = conn.query_row("SELECT COUNT(*) FROM mails", [], |r| r.get(0)).optional()?.unwrap_or(0);
+        let drafts: i64 = conn.query_row("SELECT COUNT(*) FROM drafts", [], |r| r.get(0)).optional()?.unwrap_or(0);
+        let mut stmt = conn.prepare("SELECT account, COUNT(*) FROM mails GROUP BY account ORDER BY COUNT(*) DESC")?;
+        let per_account: Vec<(String, usize)> = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        Ok(CacheStats {
+            path: self.path.clone(),
+            bytes,
+            total_mails: total_mails as usize,
+            drafts: drafts as usize,
+            per_account,
+        })
+    }
+}
+
+fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
+    let ts: i64 = r.get(6)?;
+    let date = Local.timestamp_opt(ts, 0).single().unwrap_or_else(Local::now);
+    let to: Vec<Address> = serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default();
+    let links: Vec<Link> = serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default();
+    let attachments: Vec<AttachmentMeta> = serde_json::from_str(&r.get::<_, String>(15)?).unwrap_or_default();
+    let codes: Vec<Scored<String>> = serde_json::from_str(&r.get::<_, String>(19)?).unwrap_or_default();
+    let vlink_s: Option<String> = r.get(20)?;
+    let verify_link: Option<Scored<Link>> = vlink_s.and_then(|s| serde_json::from_str(&s).ok());
+    Ok(Mail {
+        account: r.get(0)?,
+        folder_raw: r.get(1)?,
+        folder: FolderKind::from_db_str(&r.get::<_, String>(2)?),
+        uid: r.get(3)?,
+        uidvalidity: r.get(4)?,
+        message_id: r.get(5)?,
+        date,
+        from: Address { name: r.get(7)?, email: r.get(8)? },
+        to,
+        subject: r.get(10)?,
+        body: r.get(11)?,
+        emphasis: vec![],
+        raw_html: r.get(12)?,
+        raw_headers: r.get(13)?,
+        links,
+        attachments,
+        unread: r.get::<_, i32>(16)? != 0,
+        flagged: r.get::<_, i32>(17)? != 0,
+        service: r.get(18)?,
+        codes,
+        verify_link,
+    })
+}
+
+fn sanitize_fts5(input: &str) -> String {
+    input
+        .split_whitespace()
+        .filter(|w| !w.contains(':'))
+        .map(|w| {
+            let clean = w.replace('"', "");
+            format!("\"{clean}\"")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::parse::parse_raw;
+
+    #[test]
+    fn sqlite_cache_fts_and_drafts() {
+        let p = std::env::temp_dir().join(format!("mcode-db-{}.db", std::process::id()));
+        let db = CacheDb::open(&p).unwrap();
+
+        let eml = b"From: OpenAI <noreply@tm.openai.com>\r\nTo: u@gmail.com\r\nSubject: Your code is 482913\r\n\r\nUse 482913 to sign in.";
+        let m = parse_raw("g-95", FolderKind::Inbox, "INBOX", 42, 100, true, false, None, eml);
+        db.upsert_mails(&[m]).unwrap();
+
+        let loaded = db.load_mails("g-95", None, 20).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].top_code(), Some("482913"));
+
+        let hits = db.search_fts(&["g-95".into()], "482913", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+
+        db.update_flags("g-95", "INBOX", 42, Some(false), Some(true)).unwrap();
+        let loaded = db.load_mails("g-95", None, 20).unwrap();
+        assert!(!loaded[0].unread);
+        assert!(loaded[0].flagged);
+
+        // 草稿保存与读取
+        let did = db
+            .save_draft(None, "g-95", &OutgoingMail { to: vec!["a@b.com".into()], subject: "草稿".into(), body: "正文".into(), ..Default::default() })
+            .unwrap();
+        let drafts = db.list_drafts().unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].id, did);
+        db.delete_draft(did).unwrap();
+        assert!(db.list_drafts().unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("db-wal"));
+        let _ = std::fs::remove_file(p.with_extension("db-shm"));
+    }
+}

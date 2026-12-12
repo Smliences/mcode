@@ -1,0 +1,215 @@
+# mcode
+
+[![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/Smliences/mcode)](https://github.com/Smliences/mcode/releases)
+
+**用 Rust 写的多邮箱极速终端客户端（TUI + CLI）** —— 合并看所有邮箱、自动识别验证码与验证链接、一键复制、实时推送、完整收发邮件与附件管理。单文件自带 SQLite（FTS5），零运行时依赖。
+
+```text
+ mcode ─ 6/6 ok ─ 1.8s ─ [缓存]
+┏ ▶ 账号 ━━━━━━━━━━━━┓┌ 邮件 (69) ───────────────────────────────────────────┐┌ 正文 ──────────────────────────────────┐
+┃▾ 全部 (6) 4        ┃│● g-95  18:42 OpenAI     Your ChatGPT code   482913  ││From: OpenAI <noreply@tm.openai.com>   │
+┃▾ gmail 4 3         ┃│● g-94  18:41 GitHub     Verify your email        🔗  ││To:   alice95+reg1@gmail.com           │
+┃  ✓ g-main          ┃│  qq    18:30 腾讯云      验证码通知           739102  ││Subj: Your ChatGPT code                │
+┃  ✓ g-94 1          ┃│★ g-96  18:22 AWS        [spam] Verify email      🔗  ││Date: 2026-12-12 18:42:05 [g-95·收件箱] │
+┃  ✓ g-95 2          ┃│  163   17:05 Apple      收据通知               📎    ││Code:  482913                          │
+┃▾ 国内 2 1          ┃│  ...                                                ││───────────────────────────────────────│
+┃  ✓ qq              ┃│  ↓ 继续下拉或按 + 加载更早邮件                        ││Your ChatGPT code is  482913           │
+┃  ✓ 163 1           ┃│                                                     ││[1] https://openai.com/...             │
+┗━━━━━━━━━━━━━━━━━━━━┛└─────────────────────────────────────────────────────┘└───────────────────────────────────────┘
+ h/l 切窗  F 文件夹  D 草稿  m/a/f 写/回/转  S 附件  t/*/d 管信(W开写)  / 本地搜 Ctrl-s 服务器搜  ? 帮助
+```
+
+---
+
+## 核心特性
+
+- **不限账号数量，合并时间线**：内置 13 家服务商预设（QQ、腾讯企业邮、163、126、yeah、新浪、搜狐、阿里、139、Gmail、Outlook、Yahoo、Proton），只填邮箱即可自动识别 IMAP/SMTP 与代理策略；支持自定义分组、通配选择、并发限流与失败指数退避。
+- **验证码 & 验证链接自动识别**：内置常见服务专用规则与中英文打分算法，自动拉取收件箱与垃圾箱（`[spam]`），识别 4~8 位数字/字母数字验证码与验证/激活/登录链接，一键复制或浏览器打开。
+- **内置 SQLite (WAL + FTS5) 毫秒级秒开**：静态编入 SQLite，零外部依赖；启动 < 30ms 秒显缓存，后台增量同步（`UIDVALIDITY` + `max_uid`），Gmail/QQ 自动挂 **IMAP IDLE** 实时推送新邮件。
+- **完整日常邮件能力**：
+  - **收发回复转发**：CLI `mcode send` 与 TUI `m` / `a` / `f`（调用 `$EDITOR` 编辑草稿，支持抄送 `Cc`、密送 `Bcc`、多附件、UTF-8 中文编码与发送确认弹窗）。
+  - **全文件夹切换**：自动解码 IMAP Modified UTF-7 中文文件夹名，按 `F` 切换收件箱 / 已发送 / 草稿箱 / 垃圾箱 / 废纸篓 / 归档 / 自定义文件夹。
+  - **邮件管理**：只读优先保护（默认不改未读状态），按 `W` 或配置 `allow_write = true` 开启标已读/未读、标星、删进废纸篓、归档、移回收件箱与批量标已读。
+  - **按需下载附件**：平时每封仅拉前 128 KB 防卡顿；按 `S` 或 `mcode attach` 按需拉取完整附件保存到 `~/Downloads`。
+  - **本地瞬搜 + 服务端搜旧信**：`/` 即时搜本地与 FTS5 索引；`Ctrl-s` 发 IMAP `UID SEARCH` 搜几年前的服务器历史邮件。
+  - **本地草稿箱防丢**：写信确认页按 `p` 暂存草稿，主界面按 `D` 随时续写或删除。
+- **凭据安全**：配置文件绝不存明文密码，仅写凭据引用：`env:VAR`（默认读 `~/api.env`）、`op://...`（1Password CLI）、`keychain:service/account`（macOS 钥匙串）、`cmd:...`。
+
+---
+
+## 安装
+
+### 方式一：下载预编译二进制（推荐）
+
+前往 [GitHub Releases](https://github.com/Smliences/mcode/releases) 下载对应平台压缩包，解压后放入 `PATH` 目录：
+
+```bash
+tar -xzf mcode-v0.2.0-x86_64-apple-darwin.tar.gz
+chmod +x mcode
+mv mcode /usr/local/bin/mcode   # 或 ~/software/bin/mcode
+```
+
+### 方式二：源码编译（Rust 1.80+）
+
+```bash
+git clone https://github.com/Smliences/mcode.git
+cd mcode
+cargo build --release
+cp target/release/mcode ~/.local/bin/mcode
+```
+
+> 单文件二进制已静态内置 SQLite 3（含 FTS5），无需额外安装系统依赖。
+
+---
+
+## 快速上手
+
+```bash
+# 1. 添加邮箱（交互式向导：自动识别服务商 + 存钥匙串或 env + 现场测登录）
+mcode account add
+
+#   如果你本机已有 aerc 配置，也可一键导入全部账号：
+mcode account import aerc
+
+# 2. 一键体检（检查配置、权限、代理端口与全部账号登录）
+mcode doctor
+
+# 3. 启动 TUI
+mcode
+```
+
+### 配置文件示例（`~/.config/mcode/config.toml`，权限 `600`）
+
+```toml
+env_file = "~/api.env"
+fetch_per_folder = 15
+fetch_junk = 5
+timeout_secs = 30
+code_max_age_mins = 15
+max_concurrency = 16
+per_host = 6
+refresh_secs = 60
+watch_timeout_secs = 300
+poll_secs = 3
+clipboard_clear_secs = 60
+notify = true
+allow_write = false          # TUI 内按 W 可临时开关
+cache = true                 # 本地 SQLite 缓存（~/.local/share/mcode/cache.db）
+idle = true                  # 支持 IDLE 的邮箱启用实时推送
+
+[proxy]
+default = "socks5://127.0.0.1:7890"
+
+[[account]]
+id = "qq"
+email = "10001@qq.com"
+password = "env:QQ_MAIL_AUTH_CODE"
+groups = ["国内"]
+
+[[account]]
+id = "g-main"
+email = "alice@gmail.com"
+password = "keychain:mcode/g-main"
+groups = ["gmail"]
+# 可选覆盖：from_name / host / port / smtp_host / smtp_port / proxy ("none" | "socks5://..." | "http://...")
+```
+
+---
+
+## CLI 命令速查
+
+### 看信与取码
+
+```bash
+mcode                                 # 启动 TUI（全部已启用账号）
+mcode -a g-95,qq                      # 选择指定账号（支持通配符 -a 'g-9*'）
+mcode -g gmail -x g-main              # 选择分组并排除某个账号
+mcode -c                              # 取最近 15 分钟最新验证码，复制并退出
+mcode -c --from openai --since 60     # 按发件人与时间窗过滤取码
+mcode -l --open                       # 取最新验证链接，复制并直接用浏览器打开
+mcode -w                              # 等待新验证码/链接：自动复制、响铃、弹通知并退出
+mcode -w -a g-95 --keep               # 持续监听不退出（适合连续注册多个账号）
+mcode -w --any                        # 监听任意新邮件（不限于验证码）
+mcode code --from github              # 脚本模式：只打印纯验证码，没有则等到超时
+mcode list has:code is:unread --json  # 非交互搜索并输出 JSON
+mcode alias g-95 reg1                 # 生成 +tag 别名（alice95+reg1@gmail.com）并复制
+```
+
+### 发信与附件
+
+```bash
+# 命令行直接发信（默认发送前确认，加 -y 跳过）
+mcode send -a qq --to friend@example.com --subject "你好" --body "这是一封测试邮件"
+
+# 抄送、密送、附件与管道正文
+echo "详见附件" | mcode send -a g-main --to a@b.com --cc c@d.com --bcc e@f.com --attach ~/report.pdf -y
+
+# 不传 --body 时自动打开 $EDITOR 编辑草稿模板
+mcode send -a g-main --to a@b.com
+
+# 按需下载指定 UID 邮件的全部附件到 ~/Downloads
+mcode attach -a qq 12345
+```
+
+### 账号、缓存与诊断
+
+```bash
+mcode account list                    # 查看全部账号、分组与凭据引用
+mcode account add                     # 交互式添加账号
+mcode account test                    # 并发测试全部账号登录
+mcode account edit <id>               # 编辑配置并跳转到该账号
+mcode account enable|disable <id>     # 启用 / 停用账号
+mcode account rm <id>                 # 删除账号
+mcode account providers               # 查看内置 13 家服务商 IMAP/SMTP 预设
+
+mcode cache stats|prune|clear         # 查看 / 清理 / 清空本地 SQLite 缓存
+mcode doctor                          # 检查配置、权限、代理与账号登录
+mcode config path|edit|check          # 查看 / 编辑 / 校验配置文件
+mcode completions zsh|fish            # 生成 Shell 补全脚本
+```
+
+---
+
+## TUI 快捷键
+
+| 分类 | 按键 | 说明 |
+|---|---|---|
+| **导航与窗口** | `h` / `l` / `←` / `→` | 三栏切换焦点：侧栏 ↔ 邮件列表 ↔ 正文 |
+| | `j` / `k` / `↑` / `↓` | 上下移动 / 正文逐行滚动 |
+| | `g` / `G` | 跳到顶部 / 底部（列表底部自动触发加载更早邮件） |
+| | `\` / `z` | 隐藏显示侧栏 / 正文全屏放大与还原 |
+| | `Ctrl-d` / `Ctrl-u` | 正文下翻页 / 上翻页 |
+| | `F` | 切换文件夹（收件箱 / 已发送 / 草稿箱 / 垃圾箱 / 废纸篓 / 归档 / 自定义） |
+| **取码与预览** | `Enter` / `c` | 复制验证码（无码时复制验证链接）；多候选按 `Tab` 切换 |
+| | `v` / `V` | 复制 / 浏览器打开验证链接 |
+| | `1`-`9` | 列表焦点：快捷切分组；正文焦点：打开编号链接 `[1]`–`[9]` |
+| | `y` / `o` / `s` | 复制纯文本正文 / 浏览器看 HTML 原文 / 切换原始邮件头 |
+| | `S` | 完整下载当前邮件全部附件到 `~/Downloads` |
+| **写信与草稿** | `m` / `a` / `f` | 写新邮件 / 回复当前邮件 / 转发当前邮件（`$EDITOR`） |
+| | `p`（确认页） / `D` | 暂存到本地草稿箱 / 打开本地草稿箱续写或删除 |
+| **邮件管理** | `W` | 临时开启 / 关闭写权限（或配置 `allow_write = true`） |
+| | `t` / `*` | 切换已读未读 / 标星 `★` |
+| | `d` / `A` / `I` / `M` | 删除到废纸篓 / 归档 / 移回收件箱 / 当前列表全部标已读 |
+| **搜索与同步** | `/` + `Ctrl-s` | `/` 本地与 FTS5 即时搜；`Ctrl-s` 发 IMAP `SEARCH` 搜服务器旧邮件 |
+| | `下拉到底` / `+` | 加载更早一批邮件 |
+| | `u` / `C` / `w` | 仅未读 / 仅验证码 / 等待新码 |
+| | `r` / `R` / `?` / `q` | 增量刷新 / 强制全量刷新 / 快捷键帮助 / 退出 |
+
+> `/` 搜索支持组合语法：`from:github to:+reg subject:验证 acct:g-95 has:code has:link is:unread is:spam after:2026-12-01 关键词`。
+
+---
+
+## 退出码（便于脚本集成）
+
+- `0`：成功（取码模式下找到并已复制）
+- `1`：未找到匹配项 / 等待超时 / 用户取消
+- `2`：全部目标账号连接失败
+- `3`：配置错误或没有启用账号
+
+---
+
+## 许可证
+
+[MIT](LICENSE)
