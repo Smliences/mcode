@@ -1,15 +1,15 @@
-//! TUI 渲染：Winc 风格三浮岛布局（浅灰画布 + 三块独立圆角卡片 + 均匀呼吸留白），支持 K 一键切换浅/深/终端主题。
+//! TUI 渲染：Winc 风格三浮岛布局（浅灰画布 + 半块实心圆角白卡片，彻底消除直角背景毛刺），支持 K 实时切主题。
 
 use chrono::{Local, TimeZone};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::app::{AccountStatus, App, ConfirmAction, Focus, FolderView, PreviewCache, PreviewCacheKey, SidebarItem};
-use super::theme::Palette;
+use super::theme::{Palette, ThemeMode};
 use crate::engine::IdleStatus;
 use crate::mail::Mail;
 
@@ -40,7 +40,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_bottombar(f, app, &p, root[2]);
 
     if app.show_help {
-        draw_help(f, &p, size);
+        draw_help(f, app.theme, &p, size);
     } else if app.confirm_send.is_some() {
         draw_confirm_send(f, app, &p, size);
     } else if app.confirm_action.is_some() {
@@ -52,25 +52,99 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn island_block(title: String, focused: bool, p: &Palette) -> Block<'static> {
-    let label = if focused { format!(" ● {title} ") } else { format!(" {title} ") };
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(p.border_type(focused))
-        .border_style(p.border(focused))
-        .padding(Padding::horizontal(1))
-        .style(p.card())
-        .title(Span::styled(label, p.pane_title(focused)))
-}
+/// 绘制实心圆角浮岛背景块，并返回内部内容区域 `Rect`。
+/// - 浮岛模式（islands-light / islands-dark）：用 `▄` / `▀` / `▐` / `▌` 画出真正切掉四角的圆角卡片块（四角纯画布色，绝无白色直角毛刺）；
+/// - 终端原生模式（terminal）：使用透明圆角细边框 `BorderType::Rounded`。
+fn render_card(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    focused: bool,
+    theme: ThemeMode,
+    p: &Palette,
+    bg: Color,
+) -> Rect {
+    if !theme.is_islands() {
+        let label = if focused { format!(" ● {title} ") } else { format!(" {title} ") };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(p.border_type(focused))
+            .border_style(p.border(focused))
+            .padding(Padding::horizontal(1))
+            .style(Style::default().bg(bg).fg(p.text))
+            .title(Span::styled(label, p.pane_title(focused)));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        return inner;
+    }
 
-fn popup_block(title: String, p: &Palette) -> Block<'static> {
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(p.border_type(true))
-        .border_style(p.border(true))
-        .padding(Padding::horizontal(1))
-        .style(p.popup())
-        .title(Span::styled(format!(" ● {title} "), p.pane_title(true)))
+    if area.width < 4 || area.height < 4 {
+        return area;
+    }
+
+    let buf = f.buffer_mut();
+    let x0 = area.x;
+    let x1 = area.x + area.width - 1;
+    let y0 = area.y;
+    let y1 = area.y + area.height - 1;
+
+    let edge_style = Style::default().fg(bg).bg(p.canvas_bg);
+    let corner_style = Style::default().fg(p.canvas_bg).bg(p.canvas_bg);
+    let fill_style = Style::default().fg(p.text).bg(bg);
+
+    // 1. 顶边与底边：四角保持纯画布色（切角形成视觉圆角），中间用半块 ▄ / ▀ 画出平滑上下边缘
+    for x in x0..=x1 {
+        if x == x0 || x == x1 {
+            buf[(x, y0)].set_symbol(" ").set_style(corner_style);
+            buf[(x, y1)].set_symbol(" ").set_style(corner_style);
+        } else {
+            buf[(x, y0)].set_symbol("▄").set_style(edge_style);
+            buf[(x, y1)].set_symbol("▀").set_style(edge_style);
+        }
+    }
+
+    // 2. 中间行：左右各用半块 ▐ / ▌ 收缩半列（与顶底切角形成 45° 圆角弧度），内部填充卡片底色
+    for y in (y0 + 1)..y1 {
+        buf[(x0, y)].set_symbol("▐").set_style(edge_style);
+        buf[(x1, y)].set_symbol("▌").set_style(edge_style);
+        for x in (x0 + 1)..x1 {
+            buf[(x, y)].set_symbol(" ").set_style(fill_style);
+        }
+    }
+
+    // 3. 标题下方一条极淡的卡片内分隔细线（留出呼吸感）
+    let body_top = if area.height >= 6 {
+        let sep_y = y0 + 2;
+        let sep_style = Style::default().fg(if focused { p.border_focus } else { p.border_idle }).bg(bg);
+        for x in (x0 + 2)..(x1.saturating_sub(1)) {
+            buf[(x, sep_y)].set_symbol("─").set_style(sep_style);
+        }
+        y0 + 3
+    } else {
+        y0 + 2
+    };
+
+    // 4. 卡片内顶栏标题（紧贴卡片顶部，聚焦时带清透蓝指示点与加粗）
+    let header_area = Rect::new(x0 + 2, y0 + 1, area.width.saturating_sub(4), 1);
+    let header_line = if focused {
+        Line::from(vec![
+            Span::styled("● ", Style::default().fg(p.border_focus).bg(bg)),
+            Span::styled(title.to_string(), Style::default().fg(p.border_focus).bg(bg).add_modifier(Modifier::BOLD)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("○ ", Style::default().fg(p.subtle).bg(bg)),
+            Span::styled(title.to_string(), Style::default().fg(p.muted).bg(bg)),
+        ])
+    };
+    f.render_widget(Paragraph::new(header_line).style(fill_style), header_area);
+
+    Rect::new(
+        x0 + 2,
+        body_top,
+        area.width.saturating_sub(4),
+        y1.saturating_sub(body_top),
+    )
 }
 
 fn draw_topbar(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
@@ -155,21 +229,18 @@ fn draw_main(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     if app.preview_zoom {
         app.pane_areas.sidebar = None;
         app.pane_areas.list = None;
-        app.pane_areas.preview = Some(area);
         draw_preview(f, app, p, area);
         return;
     }
-    let gap = if app.theme.is_islands() { 1 } else { 0 };
+    // 浮岛模式下左右半块已自带半格画布边，间距 0 已有整 1 格画布呼吸，宽屏下给 1 格更舒展
+    let gap = if app.theme.is_islands() && area.width >= 110 { 1 } else { 0 };
     let show_side = app.show_sidebar && area.width >= 95;
     if show_side {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .spacing(gap)
-            .constraints([Constraint::Length(24), Constraint::Percentage(45), Constraint::Min(30)])
+            .constraints([Constraint::Length(25), Constraint::Percentage(45), Constraint::Min(30)])
             .split(area);
-        app.pane_areas.sidebar = Some(cols[0]);
-        app.pane_areas.list = Some(cols[1]);
-        app.pane_areas.preview = Some(cols[2]);
         draw_sidebar(f, app, p, cols[0]);
         draw_list(f, app, p, cols[1]);
         draw_preview(f, app, p, cols[2]);
@@ -180,8 +251,6 @@ fn draw_main(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
             .split(area);
         app.pane_areas.sidebar = None;
-        app.pane_areas.list = Some(cols[0]);
-        app.pane_areas.preview = Some(cols[1]);
         draw_list(f, app, p, cols[0]);
         draw_preview(f, app, p, cols[1]);
     } else {
@@ -191,8 +260,6 @@ fn draw_main(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(area);
         app.pane_areas.sidebar = None;
-        app.pane_areas.list = Some(rows[0]);
-        app.pane_areas.preview = Some(rows[1]);
         draw_list(f, app, p, rows[0]);
         draw_preview(f, app, p, rows[1]);
     }
@@ -200,6 +267,9 @@ fn draw_main(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
 
 fn draw_sidebar(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let focused = app.focus == Focus::Sidebar;
+    let inner = render_card(f, area, "账号", focused, app.theme, p, p.card_bg);
+    app.pane_areas.sidebar = Some(inner);
+
     let spinner = app.spinner_char();
     let items: Vec<ListItem> = app
         .sidebar_items
@@ -250,19 +320,25 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         .collect();
 
     let list = List::new(items)
-        .block(island_block("账号".into(), focused, p))
         .style(p.card())
         .highlight_style(p.selected(focused))
         .highlight_symbol(if focused { "▸ " } else { "  " });
-    f.render_stateful_widget(list, area, &mut app.sidebar_state);
+    f.render_stateful_widget(list, inner, &mut app.sidebar_state);
 }
 
 fn draw_list(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let focused = app.focus == Focus::List;
     let vis_len = app.visible_len();
-    // 扣除左右边框 (2) + 左右 Padding (2) + highlight_symbol (2)
-    let inner_w = area.width.saturating_sub(6) as usize;
 
+    let scope = match &app.active_filter {
+        SidebarItem::All => app.folder_view.label(),
+        SidebarItem::Group(g) => format!("{g} · {}", app.folder_view.label()),
+        SidebarItem::Account { id, .. } => format!("{id} · {}", app.folder_view.label()),
+    };
+    let inner = render_card(f, area, &format!("{scope} ({vis_len})"), focused, app.theme, p, p.card_bg);
+    app.pane_areas.list = Some(inner);
+
+    let inner_w = inner.width.saturating_sub(2) as usize;
     let mut err_lines: Vec<(String, String)> = vec![];
     for a in &app.accounts {
         if app.account_in_active_filter(a) {
@@ -272,24 +348,17 @@ fn draw_list(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         }
     }
 
-    let scope = match &app.active_filter {
-        SidebarItem::All => app.folder_view.label(),
-        SidebarItem::Group(g) => format!("{g} · {}", app.folder_view.label()),
-        SidebarItem::Account { id, .. } => format!("{id} · {}", app.folder_view.label()),
-    };
-    let block = island_block(format!("{scope} ({vis_len})"), focused, p);
-
     if vis_len == 0 && err_lines.is_empty() {
         let msg = if app.summary_counts().2 > 0 || app.loading_more_pending > 0 || app.searching_server {
             format!("{} 正在拉取邮件...", app.spinner_char())
         } else {
             "没有匹配的邮件（按 F 切文件夹，或 / 后 Ctrl-s 搜服务器）".into()
         };
-        f.render_widget(Paragraph::new(msg).style(p.muted()).block(block), area);
+        f.render_widget(Paragraph::new(msg).style(p.muted().bg(p.card_bg)), inner);
         return;
     }
 
-    let view_h = area.height.saturating_sub(2).max(1) as usize;
+    let view_h = inner.height.max(1) as usize;
     let footer_rows: usize = usize::from(app.loading_more_pending > 0 || (vis_len > 0 && app.folder_view == FolderView::DefaultInboxSpam));
     let total_rows = vis_len + footer_rows + err_lines.len();
 
@@ -356,11 +425,10 @@ fn draw_list(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         view_state.select(Some(app.list_idx - offset));
     }
     let list = List::new(items)
-        .block(block)
         .style(p.card())
         .highlight_style(p.selected(focused))
         .highlight_symbol(if focused { "▸ " } else { "  " });
-    f.render_stateful_widget(list, area, &mut view_state);
+    f.render_stateful_widget(list, inner, &mut view_state);
 }
 
 fn mail_row(
@@ -447,15 +515,20 @@ fn mail_row(
 
 fn draw_preview(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let focused = app.focus == Focus::Preview;
-    // 扣除左右边框 (2) + 左右 Padding (2)
+    // 预估内部宽高用于构建缓存（与 render_card 一致：宽 -4，高在浮岛下 -4，原生下 -2）
     let inner_w = area.width.saturating_sub(4).max(10) as usize;
-    let inner_h = area.height.saturating_sub(2) as usize;
+    let inner_h = if app.theme.is_islands() && area.height >= 6 {
+        area.height.saturating_sub(4) as usize
+    } else {
+        area.height.saturating_sub(2) as usize
+    };
 
     let cache_key = {
         let Some(mail) = app.selected_mail() else {
             app.preview_max_scroll = 0;
-            let block = island_block("正文".into(), focused, p);
-            f.render_widget(Paragraph::new("未选中邮件").style(p.muted()).block(block), area);
+            let inner = render_card(f, area, "正文", focused, app.theme, p, p.card_bg);
+            app.pane_areas.preview = Some(inner);
+            f.render_widget(Paragraph::new("未选中邮件").style(p.muted().bg(p.card_bg)), inner);
             return;
         };
         PreviewCacheKey {
@@ -497,6 +570,9 @@ fn draw_preview(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         format!("正文{pct}")
     };
 
+    let inner = render_card(f, area, &title, focused, app.theme, p, p.card_bg);
+    app.pane_areas.preview = Some(inner);
+
     let view_lines: Vec<Line<'_>> = cached
         .lines
         .iter()
@@ -506,11 +582,10 @@ fn draw_preview(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         })
         .collect();
     let para = Paragraph::new(view_lines)
-        .block(island_block(title, focused, p))
         .style(p.card())
         .wrap(Wrap { trim: false })
         .scroll((app.preview_scroll, 0));
-    f.render_widget(para, area);
+    f.render_widget(para, inner);
 }
 
 fn build_preview_lines(
@@ -672,11 +747,12 @@ fn draw_bottombar(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     f.render_widget(Paragraph::new(line).style(p.canvas()), area);
 }
 
-fn draw_help(f: &mut Frame, p: &Palette, area: Rect) {
-    let w = 78u16.min(area.width.saturating_sub(4));
-    let h = 28u16.min(area.height.saturating_sub(2));
+fn draw_help(f: &mut Frame, theme: ThemeMode, p: &Palette, area: Rect) {
+    let w = 80u16.min(area.width.saturating_sub(4));
+    let h = 29u16.min(area.height.saturating_sub(2));
     let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
+    let inner = render_card(f, rect, "快捷键帮助", true, theme, p, p.popup_bg);
 
     let lines = vec![
         Line::from(Span::styled("导航、视图与主题（支持鼠标滚轮与点击，拖选复制按住 Option/Shift）", p.title())),
@@ -702,20 +778,17 @@ fn draw_help(f: &mut Frame, p: &Palette, area: Rect) {
         Line::from("  侧栏图标          ⚡ IDLE实时推送在线  ✓ 定时刷新  ✗ 同步失败"),
     ];
 
-    let para = Paragraph::new(lines)
-        .block(popup_block("快捷键帮助".into(), p))
-        .style(p.popup())
-        .wrap(Wrap { trim: false });
-    f.render_widget(para, rect);
+    f.render_widget(Paragraph::new(lines).style(p.popup()).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_confirm_send(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let Some(cs) = &app.confirm_send else { return };
     let acct = &app.accounts[cs.account_idx];
-    let w = 74u16.min(area.width.saturating_sub(4));
-    let h = 21u16.min(area.height.saturating_sub(2));
+    let w = 76u16.min(area.width.saturating_sub(4));
+    let h = 22u16.min(area.height.saturating_sub(2));
     let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
+    let inner = render_card(f, rect, "确认发送邮件", true, app.theme, p, p.popup_bg);
 
     let mut lines = vec![
         Line::from(vec![
@@ -742,7 +815,7 @@ fn draw_confirm_send(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
         let att: Vec<String> = cs.mail.attachments.iter().map(|x| x.display().to_string()).collect();
         lines.push(Line::from(vec![Span::styled("附  件    ", p.subtle()), Span::styled(att.join(", "), p.text_style())]));
     }
-    lines.push(Line::from(Span::styled("─".repeat(w.saturating_sub(6) as usize), p.border(false))));
+    lines.push(Line::from(Span::styled("─".repeat(inner.width.saturating_sub(1) as usize), p.border(false))));
     for l in cs.mail.body.lines().take(7) {
         lines.push(Line::from(Span::styled(l.to_string(), p.text_style())));
     }
@@ -759,17 +832,13 @@ fn draw_confirm_send(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
         Span::styled(" Esc 取消 ", p.muted()),
     ]));
 
-    let para = Paragraph::new(lines)
-        .block(popup_block("确认发送邮件".into(), p))
-        .style(p.popup())
-        .wrap(Wrap { trim: false });
-    f.render_widget(para, rect);
+    f.render_widget(Paragraph::new(lines).style(p.popup()).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_confirm_action(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let Some(act) = &app.confirm_action else { return };
-    let w = 64u16.min(area.width.saturating_sub(4));
-    let h = 8u16;
+    let w = 66u16.min(area.width.saturating_sub(4));
+    let h = 9u16;
     let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
 
@@ -788,6 +857,7 @@ fn draw_confirm_action(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
         ConfirmAction::MarkAllRead { items } => ("确认全部标为已读", format!("将当前列表中的 {} 封未读邮件全部标为已读？", items.len())),
     };
 
+    let inner = render_card(f, rect, title, true, app.theme, p, p.popup_bg);
     let lines = vec![
         Line::from(""),
         Line::from(Span::styled(format!("  {msg}"), p.text_style())),
@@ -800,19 +870,16 @@ fn draw_confirm_action(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
         ]),
     ];
 
-    let para = Paragraph::new(lines)
-        .block(popup_block(title.into(), p))
-        .style(p.popup())
-        .wrap(Wrap { trim: false });
-    f.render_widget(para, rect);
+    f.render_widget(Paragraph::new(lines).style(p.popup()).wrap(Wrap { trim: false }), inner);
 }
 
 fn draw_folder_picker(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let Some((choices, idx)) = &app.folder_picker else { return };
-    let w = 50u16.min(area.width.saturating_sub(4));
-    let h = (choices.len() as u16 + 4).min(area.height.saturating_sub(4)).max(8);
+    let w = 52u16.min(area.width.saturating_sub(4));
+    let h = (choices.len() as u16 + 5).min(area.height.saturating_sub(4)).max(9);
     let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
+    let inner = render_card(f, rect, "切换文件夹（Enter 确认 / Esc 取消）", true, app.theme, p, p.popup_bg);
 
     let items: Vec<ListItem> = choices
         .iter()
@@ -821,19 +888,19 @@ fn draw_folder_picker(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let mut state = ListState::default();
     state.select(Some(*idx));
     let list = List::new(items)
-        .block(popup_block("切换文件夹（Enter 确认 / Esc 取消）".into(), p))
         .style(p.popup())
         .highlight_style(p.selected(true))
         .highlight_symbol("▸ ");
-    f.render_stateful_widget(list, rect, &mut state);
+    f.render_stateful_widget(list, inner, &mut state);
 }
 
 fn draw_drafts_picker(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let Some((drafts, idx)) = &app.drafts_picker else { return };
-    let w = 70u16.min(area.width.saturating_sub(4));
-    let h = (drafts.len() as u16 + 5).min(area.height.saturating_sub(4)).max(8);
+    let w = 72u16.min(area.width.saturating_sub(4));
+    let h = (drafts.len() as u16 + 6).min(area.height.saturating_sub(4)).max(9);
     let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
+    let inner = render_card(f, rect, "本地草稿箱（Enter 续写 / d 删除 / Esc 取消）", true, app.theme, p, p.popup_bg);
 
     let items: Vec<ListItem> = drafts
         .iter()
@@ -854,11 +921,10 @@ fn draw_drafts_picker(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let mut state = ListState::default();
     state.select(Some(*idx));
     let list = List::new(items)
-        .block(popup_block("本地草稿箱（Enter 续写 / d 删除 / Esc 取消）".into(), p))
         .style(p.popup())
         .highlight_style(p.selected(true))
         .highlight_symbol("▸ ");
-    f.render_stateful_widget(list, rect, &mut state);
+    f.render_stateful_widget(list, inner, &mut state);
 }
 
 fn truncate_width(s: &str, max_w: usize) -> String {

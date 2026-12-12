@@ -51,14 +51,12 @@ impl App {
                 if let Some(r) = areas.sidebar {
                     if in_rect(r, col, row) {
                         self.focus = Focus::Sidebar;
-                        if row > r.y && row + 1 < r.y + r.height {
-                            let rel = (row - r.y - 1) as usize;
-                            let target = self.sidebar_state.offset() + rel;
-                            if target < self.sidebar_items.len() {
-                                self.sidebar_idx = target;
-                                self.sidebar_state.select(Some(target));
-                                self.apply_sidebar_selection(false);
-                            }
+                        let rel = (row - r.y) as usize;
+                        let target = self.sidebar_state.offset() + rel;
+                        if target < self.sidebar_items.len() {
+                            self.sidebar_idx = target;
+                            self.sidebar_state.select(Some(target));
+                            self.apply_sidebar_selection(false);
                         }
                         return;
                     }
@@ -66,15 +64,13 @@ impl App {
                 if let Some(r) = areas.list {
                     if in_rect(r, col, row) {
                         self.focus = Focus::List;
-                        if row > r.y && row + 1 < r.y + r.height {
-                            let rel = (row - r.y - 1) as usize;
-                            let target = self.list_scroll_offset + rel;
-                            if target < self.visible_len() {
-                                self.list_idx = target;
-                                self.list_state.select(Some(target));
-                                self.preview_scroll = 0;
-                                self.code_candidate_idx = 0;
-                            }
+                        let rel = (row - r.y) as usize;
+                        let target = self.list_scroll_offset + rel;
+                        if target < self.visible_len() {
+                            self.list_idx = target;
+                            self.list_state.select(Some(target));
+                            self.preview_scroll = 0;
+                            self.code_candidate_idx = 0;
                         }
                         return;
                     }
