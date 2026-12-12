@@ -40,3 +40,8 @@ opt-level = 3
 lto = "thin"
 strip = true
 panic = "abort"
+
+[profile.fast]
+inherits = "dev"
+opt-level = 1
+incremental = true

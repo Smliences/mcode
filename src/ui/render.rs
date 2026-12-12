@@ -52,27 +52,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// 绘制卡片外框并返回内部内容区域 `Rect`。
-/// - 浅/深浮岛主题：纯色背景 + 严丝合缝的直角细描边（BorderType::Plain），紧凑浮在画布上；
-/// - 终端原生主题（terminal）：保持原有透明圆角细边框不动。
+/// 绘制卡片外框并返回内部内容区域 `Rect`（统一使用光滑圆角细边框 `╭─╮│╰─╯`）。
 fn render_card(
     f: &mut Frame,
     area: Rect,
     title: &str,
     focused: bool,
-    theme: ThemeMode,
+    _theme: ThemeMode,
     p: &Palette,
     bg: Color,
 ) -> Rect {
     let label = if focused { format!(" ● {title} ") } else { format!(" {title} ") };
-    let border_type = if theme.is_islands() {
-        ratatui::widgets::BorderType::Plain
-    } else {
-        p.border_type(focused)
-    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(border_type)
+        .border_type(p.border_type(focused))
         .border_style(p.border(focused))
         .padding(Padding::horizontal(1))
         .style(Style::default().bg(bg).fg(p.text))
