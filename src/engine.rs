@@ -193,27 +193,30 @@ impl Engine {
     async fn persist_fetch_async(
         &self,
         account_id: &str,
-        mut mails: Vec<Mail>,
+        mails: Vec<Mail>,
         cursors: HashMap<String, FolderCursor>,
         folders: Vec<FolderInfo>,
         flag_updates: Vec<(String, u32, bool, bool)>,
     ) -> Vec<Mail> {
         let Some(db) = self.cache.clone() else { return mails };
         let acct = account_id.to_string();
-        let to_store = mails.clone();
         // 落盘结果决定两件后续动作是否安全：
         // 1) 是否推进同步游标（写失败还推进会导致这批邮件以后被永久跳过）
         // 2) 是否可以从内存里剥离 raw_html / raw_headers（否则按 o / s 回读会拿到空内容）
-        let stored = tokio::task::spawn_blocking(move || {
+        //
+        // 这里直接把 mails 移进 blocking 任务、写完后原样交回，避免为了写库
+        // 再 clone 一份完整正文（单封 body + raw_html 可达上百 KB）。
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut mails = mails;
             let mut stored_ok = true;
             if !folders.is_empty() {
                 if let Err(e) = db.save_folders(&acct, &folders) {
                     tracing::warn!(account = %acct, err = %e, "缓存文件夹列表失败");
                 }
             }
-            if !to_store.is_empty() {
-                if let Err(e) = db.upsert_mails(&to_store) {
-                    tracing::warn!(account = %acct, count = to_store.len(), err = %e, "写入邮件缓存失败");
+            if !mails.is_empty() {
+                if let Err(e) = db.upsert_mails(&mails) {
+                    tracing::warn!(account = %acct, count = mails.len(), err = %e, "写入邮件缓存失败");
                     stored_ok = false;
                 }
             }
@@ -238,27 +241,27 @@ impl Engine {
                     tracing::warn!(account = %acct, err = %e, "写入标志变更失败");
                 }
             }
-            stored_ok
-        })
-        .await;
-        let stored_ok = match &stored {
-            Ok(ok) => *ok,
-            Err(e) => {
-                tracing::warn!(account = %account_id, err = %e, "缓存落盘任务异常中止");
-                false
+            if stored_ok {
+                // 已确认落盘，才从常驻内存剥离大体积字段（按 o / s 时 0.05ms 按需读取）
+                for m in &mut mails {
+                    m.raw_html = None;
+                    m.raw_headers.clear();
+                    m.raw_headers.shrink_to_fit();
+                    m.emphasis.clear();
+                    m.emphasis.shrink_to_fit();
+                }
             }
-        };
-        if stored_ok {
-            // 已确认落盘，才从常驻内存剥离大体积字段（按 o / s 时 0.05ms 按需读取）
-            for m in &mut mails {
-                m.raw_html = None;
-                m.raw_headers.clear();
-                m.raw_headers.shrink_to_fit();
-                m.emphasis.clear();
-                m.emphasis.shrink_to_fit();
+            mails
+        });
+        match handle.await {
+            Ok(mails) => mails,
+            Err(e) => {
+                // release 使用 panic = "abort"，正常不会走到这里；
+                // 仅在任务被取消 / 运行时关闭时发生，此时同步流程本身也在退出。
+                tracing::warn!(account = %account_id, err = %e, "缓存落盘任务异常中止");
+                Vec::new()
             }
         }
-        mails
     }
 
     fn spawn_persist_bg(
