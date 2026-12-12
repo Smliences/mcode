@@ -56,16 +56,28 @@ pub fn merge_incoming(
     merge_mode: bool,
 ) -> MergeOutcome {
     let mut out = MergeOutcome::default();
+    if incoming.is_empty() {
+        return out;
+    }
     if !merge_mode && entry.is_empty() {
         out.appended = incoming.len();
         *entry = incoming;
         return out;
     }
 
-    // 文件夹数量很少，索引里每个文件夹名只 clone 一次
+    // 索引键是自有的文件夹名：只有出现新文件夹时才 clone 一次，
+    // 已存在的文件夹直接复用（不能写成 index.entry(m.folder_raw.clone())，
+    // 那样实参会对每封邮件都求值一次）
     let mut index: HashMap<String, HashMap<u32, usize>> = HashMap::new();
     for (i, m) in entry.iter().enumerate() {
-        index.entry(m.folder_raw.clone()).or_default().insert(m.uid, i);
+        match index.get_mut(&m.folder_raw) {
+            Some(fmap) => {
+                fmap.insert(m.uid, i);
+            }
+            None => {
+                index.insert(m.folder_raw.clone(), HashMap::from([(m.uid, i)]));
+            }
+        }
     }
 
     for m in incoming {
@@ -105,20 +117,32 @@ pub fn merge_incoming(
 
 /// 把增量同步观测到的标志变化应用到已有序列表
 pub fn apply_incoming_flags(entry: &mut [Mail], flag_updates: &[(String, u32, bool, bool)]) {
-    if flag_updates.is_empty() {
+    if entry.is_empty() || flag_updates.is_empty() {
         return;
     }
+    // 少量标志变化时直接线性查找，比在上千封邮件上建整张索引更省
+    const INDEX_THRESHOLD: usize = 8;
+    if flag_updates.len() <= INDEX_THRESHOLD {
+        for (folder_raw, uid, unread, flagged) in flag_updates {
+            if let Some(m) = entry.iter_mut().find(|x| &x.folder_raw == folder_raw && x.uid == *uid) {
+                m.unread = *unread;
+                m.flagged = *flagged;
+            }
+        }
+        return;
+    }
+
     // 索引键使用自有的文件夹名：每个文件夹只 clone 一次，
     // 避免与 entry 的借用冲突（若用 &str 作键就无法同时可变访问 entry）
     let mut index: HashMap<String, HashMap<u32, usize>> = HashMap::new();
-    for m in entry.iter() {
-        if !index.contains_key(&m.folder_raw) {
-            index.insert(m.folder_raw.clone(), HashMap::new());
-        }
-    }
     for (i, m) in entry.iter().enumerate() {
-        if let Some(f) = index.get_mut(&m.folder_raw) {
-            f.insert(m.uid, i);
+        match index.get_mut(&m.folder_raw) {
+            Some(fmap) => {
+                fmap.insert(m.uid, i);
+            }
+            None => {
+                index.insert(m.folder_raw.clone(), HashMap::from([(m.uid, i)]));
+            }
         }
     }
     for (folder_raw, uid, unread, flagged) in flag_updates {
@@ -442,5 +466,59 @@ mod tests {
         assert_eq!(out.appended, 2);
         assert_eq!(entry.len(), 2);
         assert!(out.new_mails.is_empty() && out.code_mail.is_none(), "首次全量不应触发通知");
+    }
+
+    #[test]
+    fn empty_incoming_is_noop() {
+        let mut entry = vec![mk("qq", "INBOX", 1, "a", 100)];
+        let out = merge_incoming(&mut entry, vec![], &no_flags(), "qq", true, true, true);
+
+        assert_eq!((out.appended, out.replaced), (0, 0));
+        assert_eq!(entry.len(), 1, "空包不应改动已有列表");
+        assert!(out.new_mails.is_empty() && out.code_mail.is_none());
+    }
+
+    #[test]
+    fn flags_small_batch_uses_linear_path() {
+        // <= 8 条走线性扫描：结果必须与索引路径一致
+        let mut entry: Vec<Mail> = (1..=20)
+            .map(|uid| mk("qq", "INBOX", uid, "m", 1000 - uid as i64))
+            .collect();
+        let updates: Vec<(String, u32, bool, bool)> =
+            (1..=5).map(|uid| ("INBOX".to_string(), uid, false, true)).collect();
+
+        apply_incoming_flags(&mut entry, &updates);
+
+        for m in entry.iter().take(5) {
+            assert!(!m.unread && m.flagged, "uid={} 应被更新", m.uid);
+        }
+        assert!(entry[5].unread && !entry[5].flagged, "未列出的行不应变化");
+    }
+
+    #[test]
+    fn flags_large_batch_uses_index_path() {
+        // > 8 条走索引路径，覆盖跨文件夹与不存在 uid
+        let mut entry: Vec<Mail> = (1..=30)
+            .map(|uid| mk("qq", "INBOX", uid, "m", 1000 - uid as i64))
+            .chain((1..=5).map(|uid| mk("qq", "Sent", uid, "s", 500 - uid as i64)))
+            .collect();
+        let mut updates: Vec<(String, u32, bool, bool)> =
+            (1..=10).map(|uid| ("INBOX".to_string(), uid, false, false)).collect();
+        updates.push(("Sent".to_string(), 3, true, true));
+        updates.push(("Sent".to_string(), 99, true, true)); // 不存在的 uid 不应 panic
+
+        apply_incoming_flags(&mut entry, &updates);
+
+        assert!(!entry[0].unread && !entry[0].flagged);
+        assert!(entry[29].unread, "INBOX uid=30 不在更新列表");
+        let sent3 = entry.iter().find(|m| m.folder_raw == "Sent" && m.uid == 3).unwrap();
+        assert!(sent3.unread && sent3.flagged);
+    }
+
+    #[test]
+    fn flags_on_empty_entry_is_noop() {
+        let mut entry: Vec<Mail> = vec![];
+        apply_incoming_flags(&mut entry, &[("INBOX".to_string(), 1, false, true)]);
+        assert!(entry.is_empty());
     }
 }
