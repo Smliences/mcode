@@ -1,4 +1,4 @@
-//! TUI 渲染：Winc 风格三浮岛布局（浅灰画布 + 半块实心圆角白卡片，彻底消除直角背景毛刺），支持 K 实时切主题。
+//! TUI 渲染：浅/深色直角三浮岛布局（紧凑 1 格画布缝 + 严丝合缝直角细描边）与终端原生主题，按 K 实时切换。
 
 use chrono::{Local, TimeZone};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -52,9 +52,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 }
 
-/// 绘制实心圆角浮岛背景块，并返回内部内容区域 `Rect`。
-/// - 浮岛模式（islands-light / islands-dark）：用 `▄` / `▀` / `▐` / `▌` 画出真正切掉四角的圆角卡片块（四角纯画布色，绝无白色直角毛刺）；
-/// - 终端原生模式（terminal）：使用透明圆角细边框 `BorderType::Rounded`。
+/// 绘制卡片外框并返回内部内容区域 `Rect`。
+/// - 浅/深浮岛主题：纯色背景 + 严丝合缝的直角细描边（BorderType::Plain），紧凑浮在画布上；
+/// - 终端原生主题（terminal）：保持原有透明圆角细边框不动。
 fn render_card(
     f: &mut Frame,
     area: Rect,
@@ -64,87 +64,22 @@ fn render_card(
     p: &Palette,
     bg: Color,
 ) -> Rect {
-    if !theme.is_islands() {
-        let label = if focused { format!(" ● {title} ") } else { format!(" {title} ") };
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_type(p.border_type(focused))
-            .border_style(p.border(focused))
-            .padding(Padding::horizontal(1))
-            .style(Style::default().bg(bg).fg(p.text))
-            .title(Span::styled(label, p.pane_title(focused)));
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        return inner;
-    }
-
-    if area.width < 4 || area.height < 4 {
-        return area;
-    }
-
-    let buf = f.buffer_mut();
-    let x0 = area.x;
-    let x1 = area.x + area.width - 1;
-    let y0 = area.y;
-    let y1 = area.y + area.height - 1;
-
-    let edge_style = Style::default().fg(bg).bg(p.canvas_bg);
-    let corner_style = Style::default().fg(p.canvas_bg).bg(p.canvas_bg);
-    let fill_style = Style::default().fg(p.text).bg(bg);
-
-    // 1. 顶边与底边：四角保持纯画布色（切角形成视觉圆角），中间用半块 ▄ / ▀ 画出平滑上下边缘
-    for x in x0..=x1 {
-        if x == x0 || x == x1 {
-            buf[(x, y0)].set_symbol(" ").set_style(corner_style);
-            buf[(x, y1)].set_symbol(" ").set_style(corner_style);
-        } else {
-            buf[(x, y0)].set_symbol("▄").set_style(edge_style);
-            buf[(x, y1)].set_symbol("▀").set_style(edge_style);
-        }
-    }
-
-    // 2. 中间行：左右各用半块 ▐ / ▌ 收缩半列（与顶底切角形成 45° 圆角弧度），内部填充卡片底色
-    for y in (y0 + 1)..y1 {
-        buf[(x0, y)].set_symbol("▐").set_style(edge_style);
-        buf[(x1, y)].set_symbol("▌").set_style(edge_style);
-        for x in (x0 + 1)..x1 {
-            buf[(x, y)].set_symbol(" ").set_style(fill_style);
-        }
-    }
-
-    // 3. 标题下方一条极淡的卡片内分隔细线（留出呼吸感）
-    let body_top = if area.height >= 6 {
-        let sep_y = y0 + 2;
-        let sep_style = Style::default().fg(if focused { p.border_focus } else { p.border_idle }).bg(bg);
-        for x in (x0 + 2)..(x1.saturating_sub(1)) {
-            buf[(x, sep_y)].set_symbol("─").set_style(sep_style);
-        }
-        y0 + 3
+    let label = if focused { format!(" ● {title} ") } else { format!(" {title} ") };
+    let border_type = if theme.is_islands() {
+        ratatui::widgets::BorderType::Plain
     } else {
-        y0 + 2
+        p.border_type(focused)
     };
-
-    // 4. 卡片内顶栏标题（紧贴卡片顶部，聚焦时带清透蓝指示点与加粗）
-    let header_area = Rect::new(x0 + 2, y0 + 1, area.width.saturating_sub(4), 1);
-    let header_line = if focused {
-        Line::from(vec![
-            Span::styled("● ", Style::default().fg(p.border_focus).bg(bg)),
-            Span::styled(title.to_string(), Style::default().fg(p.border_focus).bg(bg).add_modifier(Modifier::BOLD)),
-        ])
-    } else {
-        Line::from(vec![
-            Span::styled("○ ", Style::default().fg(p.subtle).bg(bg)),
-            Span::styled(title.to_string(), Style::default().fg(p.muted).bg(bg)),
-        ])
-    };
-    f.render_widget(Paragraph::new(header_line).style(fill_style), header_area);
-
-    Rect::new(
-        x0 + 2,
-        body_top,
-        area.width.saturating_sub(4),
-        y1.saturating_sub(body_top),
-    )
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(p.border(focused))
+        .padding(Padding::horizontal(1))
+        .style(Style::default().bg(bg).fg(p.text))
+        .title(Span::styled(label, p.pane_title(focused)));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    inner
 }
 
 fn draw_topbar(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
@@ -232,14 +167,14 @@ fn draw_main(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
         draw_preview(f, app, p, area);
         return;
     }
-    // 浮岛模式下左右半块已自带半格画布边，间距 0 已有整 1 格画布呼吸，宽屏下给 1 格更舒展
-    let gap = if app.theme.is_islands() && area.width >= 110 { 1 } else { 0 };
+    // 浮岛之间固定紧凑 1 格画布缝；原生终端保持 0 间距不动
+    let gap = if app.theme.is_islands() { 1 } else { 0 };
     let show_side = app.show_sidebar && area.width >= 95;
     if show_side {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .spacing(gap)
-            .constraints([Constraint::Length(25), Constraint::Percentage(45), Constraint::Min(30)])
+            .constraints([Constraint::Length(23), Constraint::Percentage(46), Constraint::Min(30)])
             .split(area);
         draw_sidebar(f, app, p, cols[0]);
         draw_list(f, app, p, cols[1]);
@@ -515,13 +450,8 @@ fn mail_row(
 
 fn draw_preview(f: &mut Frame, app: &mut App, p: &Palette, area: Rect) {
     let focused = app.focus == Focus::Preview;
-    // 预估内部宽高用于构建缓存（与 render_card 一致：宽 -4，高在浮岛下 -4，原生下 -2）
     let inner_w = area.width.saturating_sub(4).max(10) as usize;
-    let inner_h = if app.theme.is_islands() && area.height >= 6 {
-        area.height.saturating_sub(4) as usize
-    } else {
-        area.height.saturating_sub(2) as usize
-    };
+    let inner_h = area.height.saturating_sub(2) as usize;
 
     let cache_key = {
         let Some(mail) = app.selected_mail() else {
