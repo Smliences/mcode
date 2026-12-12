@@ -392,7 +392,8 @@ impl App {
         if self.threaded {
             self.visible_cache = build_threaded_rows(&flat, &self.mails_by_account);
         } else {
-            keyed.sort_unstable_by_key(|t| std::cmp::Reverse(t.0));
+            // 稳定排序：同一秒到达的多封邮件保持原有（账号顺序, 下标）次序，避免列表抖动
+            keyed.sort_by_key(|t| std::cmp::Reverse(t.0));
             self.visible_cache = keyed
                 .into_iter()
                 .map(|(_, account, index)| VisibleRow { account, index, thread_prefix: String::new() })

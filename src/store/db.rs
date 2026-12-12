@@ -106,7 +106,10 @@ impl CacheDb {
                 INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
                 VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
             END;
-            CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE ON mails BEGIN
+            -- 旧版本对任意 UPDATE 都重建 FTS 索引，标已读/标星会白白重新分词整封正文；
+            -- 先删旧触发器，再只对真正参与索引的列建触发器（对已有缓存库也生效）
+            DROP TRIGGER IF EXISTS mails_au;
+            CREATE TRIGGER mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
                 INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
                 VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
                 INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
@@ -356,22 +359,9 @@ impl CacheDb {
         Ok(())
     }
 
-    /// 更新缓存中单封或多封邮件的已读/标星标志
+    /// 更新缓存中单封邮件的已读/标星标志（单元素委托给批量实现，避免两份 SQL 分叉）
     pub fn update_flags(&self, account: &str, folder_raw: &str, uid: u32, unread: Option<bool>, flagged: Option<bool>) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(u) = unread {
-            conn.execute(
-                "UPDATE mails SET unread = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
-                params![u as i32, account, folder_raw, uid],
-            )?;
-        }
-        if let Some(f) = flagged {
-            conn.execute(
-                "UPDATE mails SET flagged = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
-                params![f as i32, account, folder_raw, uid],
-            )?;
-        }
-        Ok(())
+        self.update_flags_batch(account, folder_raw, &[uid], unread, flagged)
     }
 
     /// 批量更新同一文件夹内多封邮件的已读/标星标志（单事务，避免逐封 fsync）
@@ -379,24 +369,29 @@ impl CacheDb {
         if uids.is_empty() {
             return Ok(());
         }
+        // 两个标志同时给时合成一条 UPDATE：既少一次语句，也少一次触发器/索引开销
+        let sql = match (unread, flagged) {
+            (Some(_), Some(_)) => {
+                "UPDATE mails SET unread = ?1, flagged = ?2 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND (unread != ?1 OR flagged != ?2)"
+            }
+            (Some(_), None) => {
+                "UPDATE mails SET unread = ?1 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND unread != ?1"
+            }
+            (None, Some(_)) => {
+                "UPDATE mails SET flagged = ?2 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND flagged != ?2"
+            }
+            (None, None) => return Ok(()),
+        };
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         {
-            if let Some(u) = unread {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE mails SET unread = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
-                )?;
-                for uid in uids {
-                    stmt.execute(params![u as i32, account, folder_raw, uid])?;
-                }
-            }
-            if let Some(f) = flagged {
-                let mut stmt = tx.prepare_cached(
-                    "UPDATE mails SET flagged = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
-                )?;
-                for uid in uids {
-                    stmt.execute(params![f as i32, account, folder_raw, uid])?;
-                }
+            let mut stmt = tx.prepare_cached(sql)?;
+            for uid in uids {
+                // 未提供的标志以 0 占位，SQL 里不会引用对应参数
+                stmt.execute(params![unread.unwrap_or(false) as i32, flagged.unwrap_or(false) as i32, account, folder_raw, uid])?;
             }
         }
         tx.commit()?;
@@ -430,8 +425,10 @@ impl CacheDb {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         {
+            // 只有标志真正变化才更新，否则每封邮件都会触发 mails_au 重建 FTS 索引
             let mut stmt = tx.prepare_cached(
-                "UPDATE mails SET unread = ?1, flagged = ?2 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5",
+                "UPDATE mails SET unread = ?1, flagged = ?2 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND (unread != ?1 OR flagged != ?2)",
             )?;
             for (folder_raw, uid, unread, flagged) in updates {
                 stmt.execute(params![*unread as i32, *flagged as i32, account, folder_raw, uid])?;
@@ -441,14 +438,9 @@ impl CacheDb {
         Ok(())
     }
 
-    /// 从缓存移除已删除/已移走的邮件
+    /// 从缓存移除已删除/已移走的单封邮件（单元素委托给批量实现）
     pub fn delete_cached_mail(&self, account: &str, folder_raw: &str, uid: u32) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
-            params![account, folder_raw, uid],
-        )?;
-        Ok(())
+        self.delete_mails_batch(account, folder_raw, &[uid])
     }
 
     /// 缓存文件夹列表
