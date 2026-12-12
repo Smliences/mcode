@@ -127,7 +127,7 @@ pub async fn run(
     match send_mail_with_raw(acct, &password, &mail, timeout).await {
         Ok((msg_id, raw_mime)) => {
             if acct.append_sent {
-                let _ = ops::append_to_sent(acct, &password, None, &raw_mime, timeout).await;
+                let _ = ops::append_to_sent(None, acct, &password, None, &raw_mime, timeout).await;
             }
             if json {
                 println!(

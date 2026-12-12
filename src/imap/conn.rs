@@ -1,7 +1,9 @@
 //! 连接层：TCP（直连 / SOCKS5 / HTTP CONNECT）→ TLS / STARTTLS → 登录 → IMAP ID
 
+use std::collections::HashMap;
 use std::fmt;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_imap::{Client, Session};
@@ -151,11 +153,63 @@ fn base64(s: &str) -> String {
     base64_bytes(s.as_bytes())
 }
 
+static TLS_CONNECTOR: OnceLock<tokio_native_tls::TlsConnector> = OnceLock::new();
+
+fn shared_tls_connector() -> Result<&'static tokio_native_tls::TlsConnector> {
+    if let Some(c) = TLS_CONNECTOR.get() {
+        return Ok(c);
+    }
+    let raw = tokio_native_tls::native_tls::TlsConnector::builder().build().context("初始化 TLS")?;
+    let c = tokio_native_tls::TlsConnector::from(raw);
+    let _ = TLS_CONNECTOR.set(c);
+    TLS_CONNECTOR.get().ok_or_else(|| anyhow!("初始化全局 TLS Connector 失败"))
+}
+
 pub(crate) async fn tls_wrap(stream: Stream, host: &str) -> Result<Stream> {
-    let connector = tokio_native_tls::native_tls::TlsConnector::builder().build().context("初始化 TLS")?;
-    let connector = tokio_native_tls::TlsConnector::from(connector);
+    let connector = shared_tls_connector()?;
     let tls = connector.connect(host, stream).await.map_err(|e| anyhow!("TLS 握手失败：{e}"))?;
     Ok(Box::new(tls))
+}
+
+/// 轻量 IMAP 短连接池（每账号最多保活 1 条空闲连接，TTL 60 秒；写操作/切文件夹/拉全文免去重复握手）
+#[derive(Default)]
+pub struct SessionPool {
+    idle: Mutex<HashMap<String, (ImapSession, Instant)>>,
+}
+
+impl SessionPool {
+    const TTL: Duration = Duration::from_secs(60);
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&self, account_id: &str) -> Option<ImapSession> {
+        let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let (sess, saved_at) = g.remove(account_id)?;
+        if saved_at.elapsed() < Self::TTL {
+            Some(sess)
+        } else {
+            None
+        }
+    }
+
+    /// 借出一条已验证健康的 IMAP 连接；若池空或连接已失效则自动新建连接
+    pub async fn checkout(&self, acct: &Account, password: &str, timeout: Duration) -> Result<ImapSession> {
+        if let Some(mut sess) = self.take(&acct.id) {
+            if matches!(tokio::time::timeout(Duration::from_secs(3), sess.noop()).await, Ok(Ok(()))) {
+                return Ok(sess);
+            }
+        }
+        connect_timeout(acct, password, timeout).await
+    }
+
+    /// 归还一条健康连接供后续 60 秒内复用
+    pub fn checkin(&self, account_id: &str, sess: ImapSession) {
+        let mut g = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|_, (_, t)| t.elapsed() < Self::TTL);
+        g.insert(account_id.to_string(), (sess, Instant::now()));
+    }
 }
 
 /// 明文阶段手动完成 STARTTLS（问候 → STARTTLS → OK）

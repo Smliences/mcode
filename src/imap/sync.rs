@@ -8,7 +8,7 @@ use async_imap::types::{Flag, NameAttribute};
 use chrono::Local;
 use futures::TryStreamExt;
 
-use super::conn::{connect, ImapSession};
+use super::conn::{connect, ImapSession, SessionPool};
 use crate::account::Account;
 use crate::mail::{decode_imap_utf7, parse::parse_raw, FolderInfo, FolderKind, Mail};
 use crate::store::SyncStateRow;
@@ -154,7 +154,7 @@ pub async fn fetch_account(acct: &Account, password: &str, opts: &FetchOptions) 
     Ok(FetchOutput { mails, max_uids, cursors, folders, flag_updates, folders_checked })
 }
 
-/// 按需拉取任意单个文件夹（切到已发送/草稿箱/废纸篓/自定义文件夹时用）
+/// 按需拉取任意单个文件夹（切到已发送/草稿箱/废纸篓/自定义文件夹时用；支持复用短连接池）
 pub async fn fetch_single_folder(
     acct: &Account,
     password: &str,
@@ -163,20 +163,46 @@ pub async fn fetch_single_folder(
     limit: u32,
     timeout: Duration,
 ) -> Result<(Vec<Mail>, FolderCursor)> {
-    let mut session = match tokio::time::timeout(timeout, connect(acct, password)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return Err(e),
-        Err(_) => bail!("连接登录超时（{}s）", timeout.as_secs()),
+    fetch_single_folder_pooled(None, acct, password, folder_raw, kind, limit, timeout).await
+}
+
+pub async fn fetch_single_folder_pooled(
+    pool: Option<&SessionPool>,
+    acct: &Account,
+    password: &str,
+    folder_raw: &str,
+    kind: FolderKind,
+    limit: u32,
+    timeout: Duration,
+) -> Result<(Vec<Mail>, FolderCursor)> {
+    let mut session = match pool {
+        Some(p) => p.checkout(acct, password, timeout).await?,
+        None => match tokio::time::timeout(timeout, connect(acct, password)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => bail!("连接登录超时（{}s）", timeout.as_secs()),
+        },
     };
     let target = FolderTarget { raw_name: folder_raw.to_string(), kind, limit };
     let res = match tokio::time::timeout(timeout, fetch_folder(&mut session, &acct.id, &target, None, None, None)).await {
         Ok(r) => r,
         Err(_) => Err(anyhow::anyhow!("拉取 {} 超时（{}s）", folder_raw, timeout.as_secs())),
     };
-    let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
-    let (mut mails, cursor, _) = res?;
-    mails.sort_by(|a, b| b.date.cmp(&a.date));
-    Ok((mails, cursor))
+    match res {
+        Ok((mut mails, cursor, _)) => {
+            if let Some(p) = pool {
+                p.checkin(&acct.id, session);
+            } else {
+                let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+            }
+            mails.sort_by(|a, b| b.date.cmp(&a.date));
+            Ok((mails, cursor))
+        }
+        Err(e) => {
+            let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
+            Err(e)
+        }
+    }
 }
 
 /// 列出账号全部可选文件夹，并识别 RFC 6154 特殊用途 + Modified UTF-7 中文名解码
@@ -280,6 +306,7 @@ pub(crate) async fn fetch_folder(
     let mailbox = session.examine(&target.raw_name).await.with_context(|| format!("EXAMINE {}", target.raw_name))?;
     let uidvalidity = mailbox.uid_validity.unwrap_or(0);
     let exists = mailbox.exists;
+    let uid_next = mailbox.uid_next;
     if exists == 0 {
         return Ok((
             vec![],
@@ -288,29 +315,32 @@ pub(crate) async fn fetch_folder(
         ));
     }
 
-    let mut mails = Vec::new();
+    let mut raw_batch: Vec<(u32, bool, bool, Option<chrono::DateTime<Local>>, Vec<u8>)> = Vec::new();
     let mut flag_updates = Vec::new();
     let mut max_uid = after_uid.unwrap_or(0);
     let min_seq;
 
     if let Some(last) = after_uid {
-        let seq = format!("{}:*", last.saturating_add(1));
-        let stream = session.uid_fetch(&seq, FETCH_QUERY).await.context("UID FETCH")?;
-        let fetches: Vec<_> = stream.try_collect().await.context("读取 UID FETCH 流")?;
+        let skip_fetch = uid_next.is_some_and(|n| n <= last.saturating_add(1));
         min_seq = exists;
-        for f in fetches {
-            let uid = f.uid.unwrap_or(0);
-            if uid <= last {
-                continue;
-            }
-            if uid > max_uid {
-                max_uid = uid;
-            }
-            if let Some(raw) = f.body() {
-                let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
-                let date = f.internal_date().map(|d| d.with_timezone(&Local));
-                mails.push(parse_raw(account_id, target.kind.clone(), &target.raw_name, uid, uidvalidity, unread, flagged, date, raw));
+        if !skip_fetch {
+            let seq = format!("{}:*", last.saturating_add(1));
+            let stream = session.uid_fetch(&seq, FETCH_QUERY).await.context("UID FETCH")?;
+            let fetches: Vec<_> = stream.try_collect().await.context("读取 UID FETCH 流")?;
+            for f in fetches {
+                let uid = f.uid.unwrap_or(0);
+                if uid <= last {
+                    continue;
+                }
+                if uid > max_uid {
+                    max_uid = uid;
+                }
+                if let Some(raw) = f.body() {
+                    let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
+                    let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+                    let date = f.internal_date().map(|d| d.with_timezone(&Local));
+                    raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
+                }
             }
         }
     } else if let Some(before) = before_seq {
@@ -332,32 +362,34 @@ pub(crate) async fn fetch_folder(
                 let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
                 let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
                 let date = f.internal_date().map(|d| d.with_timezone(&Local));
-                mails.push(parse_raw(account_id, target.kind.clone(), &target.raw_name, uid, uidvalidity, unread, flagged, date, raw));
+                raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
             }
         }
     } else if let Some(st) = cached.filter(|s| s.uidvalidity == uidvalidity && s.max_uid > 0 && uidvalidity > 0) {
-        // 缓存命中且 UIDVALIDITY 一致：极速增量同步！只拉新邮件 + 同步最近邮件 FLAGS
+        // 缓存命中且 UIDVALIDITY 一致：极速增量同步！若 UIDNEXT 未涨则直接跳过 UID FETCH 省一次 RTT
         max_uid = st.max_uid;
         let delta = exists.saturating_sub(st.exists_count);
         min_seq = st.min_seq.saturating_add(delta).min(exists).max(1);
 
-        // 1) 拉 UID > max_uid 的新邮件
-        let seq = format!("{}:*", st.max_uid.saturating_add(1));
-        if let Ok(stream) = session.uid_fetch(&seq, FETCH_QUERY).await {
-            if let Ok(fetches) = stream.try_collect::<Vec<_>>().await {
-                for f in fetches {
-                    let uid = f.uid.unwrap_or(0);
-                    if uid <= st.max_uid {
-                        continue;
-                    }
-                    if uid > max_uid {
-                        max_uid = uid;
-                    }
-                    if let Some(raw) = f.body() {
-                        let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                        let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
-                        let date = f.internal_date().map(|d| d.with_timezone(&Local));
-                        mails.push(parse_raw(account_id, target.kind.clone(), &target.raw_name, uid, uidvalidity, unread, flagged, date, raw));
+        let no_new_mail = uid_next.is_some_and(|n| n <= st.max_uid.saturating_add(1)) && exists <= st.exists_count;
+        if !no_new_mail {
+            let seq = format!("{}:*", st.max_uid.saturating_add(1));
+            if let Ok(stream) = session.uid_fetch(&seq, FETCH_QUERY).await {
+                if let Ok(fetches) = stream.try_collect::<Vec<_>>().await {
+                    for f in fetches {
+                        let uid = f.uid.unwrap_or(0);
+                        if uid <= st.max_uid {
+                            continue;
+                        }
+                        if uid > max_uid {
+                            max_uid = uid;
+                        }
+                        if let Some(raw) = f.body() {
+                            let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
+                            let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+                            let date = f.internal_date().map(|d| d.with_timezone(&Local));
+                            raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
+                        }
                     }
                 }
             }
@@ -392,10 +424,29 @@ pub(crate) async fn fetch_folder(
                 let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
                 let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
                 let date = f.internal_date().map(|d| d.with_timezone(&Local));
-                mails.push(parse_raw(account_id, target.kind.clone(), &target.raw_name, uid, uidvalidity, unread, flagged, date, raw));
+                raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
             }
         }
     }
+
+    // 把 CPU 密集型的 MIME + HTML 转纯文本 + OTP 识别挪到 blocking 线程池，不阻塞 tokio 网络与 TUI 事件循环
+    let mails = if raw_batch.is_empty() {
+        Vec::new()
+    } else {
+        let acct_owned = account_id.to_string();
+        let kind_owned = target.kind.clone();
+        let folder_owned = target.raw_name.clone();
+        tokio::task::spawn_blocking(move || {
+            raw_batch
+                .into_iter()
+                .map(|(uid, unread, flagged, date, raw)| {
+                    parse_raw(&acct_owned, kind_owned.clone(), &folder_owned, uid, uidvalidity, unread, flagged, date, &raw)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default()
+    };
 
     Ok((mails, FolderCursor { uidvalidity, exists, min_seq, max_uid }, flag_updates))
 }

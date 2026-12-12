@@ -79,7 +79,7 @@ pub async fn run_attach(
         Some(p) => crate::config::expand_tilde(&p),
         None => dirs::download_dir().unwrap_or_else(|| crate::config::expand_tilde("~/Downloads")),
     };
-    match ops::download_attachments(acct, &pw, folder, uid, &out_dir, timeout).await {
+    match ops::download_attachments(None, acct, &pw, folder, uid, &out_dir, timeout).await {
         Ok(files) if files.is_empty() => {
             println!("这封邮件没有附件");
             Ok(1)

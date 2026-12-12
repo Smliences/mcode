@@ -205,6 +205,7 @@ impl App {
                 } else {
                     entry.push(mail);
                 }
+                self.preview_cache = None;
                 self.mark_visible_dirty();
                 self.set_toast(format!("✓ {account}：已加载完整正文"));
             }

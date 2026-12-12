@@ -8,7 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
-use super::app::{AccountStatus, App, ConfirmAction, Focus, FolderView, SidebarItem};
+use super::app::{AccountStatus, App, ConfirmAction, Focus, FolderView, PreviewCache, PreviewCacheKey, SidebarItem};
 use super::theme;
 use crate::engine::IdleStatus;
 use crate::mail::Mail;
@@ -252,47 +252,88 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let mut items: Vec<ListItem> = Vec::with_capacity(vis_len + err_lines.len() + 1);
-    for i in 0..vis_len {
-        let prefix = app.visible_row_at(i).map(|r| r.thread_prefix.as_str()).unwrap_or("");
-        if let Some(m) = app.visible_mail_at(i) {
-            items.push(mail_row(app, m, prefix, inner_w));
+    let view_h = area.height.saturating_sub(2).max(1) as usize;
+    let footer_rows: usize = usize::from(app.loading_more_pending > 0 || (vis_len > 0 && app.folder_view == FolderView::DefaultInboxSpam));
+    let total_rows = vis_len + footer_rows + err_lines.len();
+
+    // 可视窗口虚拟化：无论列表有几百还是上万封邮件，每帧仅排版屏幕可见的 ~30 行
+    let mut offset = app.list_scroll_offset;
+    if vis_len > 0 {
+        if app.list_idx < offset {
+            offset = app.list_idx;
+        } else if app.list_idx >= offset + view_h {
+            offset = app.list_idx + 1 - view_h;
+        }
+    } else {
+        offset = 0;
+    }
+    if total_rows > view_h {
+        offset = offset.min(total_rows - view_h);
+    } else {
+        offset = 0;
+    }
+    app.list_scroll_offset = offset;
+
+    let end = (offset + view_h).min(total_rows);
+    let now = Local::now();
+    let today = now.date_naive();
+    let code_cutoff = now - chrono::Duration::minutes(app.cfg.code_max_age_mins);
+
+    let mut items: Vec<ListItem> = Vec::with_capacity(end.saturating_sub(offset));
+    for row_i in offset..end {
+        if row_i < vis_len {
+            let prefix = app.visible_row_at(row_i).map(|r| r.thread_prefix.as_str()).unwrap_or("");
+            if let Some(m) = app.visible_mail_at(row_i) {
+                items.push(mail_row(app, m, prefix, inner_w, today, code_cutoff));
+            }
+        } else if footer_rows > 0 && row_i == vis_len {
+            if app.loading_more_pending > 0 {
+                items.push(ListItem::new(Line::from(Span::styled(
+                    format!("  {} 正在加载更多邮件...", app.spinner_char()),
+                    Style::default().fg(Color::Cyan),
+                ))));
+            } else {
+                let more_accts = app.more_available_accounts();
+                if more_accts > 0 {
+                    items.push(ListItem::new(Line::from(Span::styled(
+                        format!("  ↓ 继续下拉或按 + 加载更早邮件（{more_accts} 个账号还有更早邮件）"),
+                        theme::muted(),
+                    ))));
+                } else if app.summary_counts().2 == 0 {
+                    items.push(ListItem::new(Line::from(Span::styled("  ── 已加载全部邮件 ──", theme::muted()))));
+                }
+            }
+        } else {
+            let err_idx = row_i.saturating_sub(vis_len + footer_rows);
+            if let Some((id, reason)) = err_lines.get(err_idx) {
+                items.push(ListItem::new(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(pad_width(id, 8), theme::err()),
+                    Span::styled(format!(" ✗ {reason}"), theme::err()),
+                ])));
+            }
         }
     }
 
-    if app.loading_more_pending > 0 {
-        items.push(ListItem::new(Line::from(Span::styled(
-            format!("  {} 正在加载更多邮件...", app.spinner_char()),
-            Style::default().fg(Color::Cyan),
-        ))));
-    } else if vis_len > 0 && app.folder_view == FolderView::DefaultInboxSpam {
-        let more_accts = app.more_available_accounts();
-        if more_accts > 0 {
-            items.push(ListItem::new(Line::from(Span::styled(
-                format!("  ↓ 继续下拉或按 + 加载更早邮件（{more_accts} 个账号还有更早邮件）"),
-                theme::muted(),
-            ))));
-        } else if app.summary_counts().2 == 0 {
-            items.push(ListItem::new(Line::from(Span::styled("  ── 已加载全部邮件 ──", theme::muted()))));
-        }
+    let mut view_state = ListState::default();
+    if vis_len > 0 && app.list_idx >= offset && app.list_idx < end {
+        view_state.select(Some(app.list_idx - offset));
     }
-
-    for (id, reason) in &err_lines {
-        items.push(ListItem::new(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(pad_width(id, 8), theme::err()),
-            Span::styled(format!(" ✗ {reason}"), theme::err()),
-        ])));
-    }
-
     let list = List::new(items)
         .block(block)
         .highlight_style(theme::selected(focused))
         .highlight_symbol(if focused { "▸" } else { " " });
-    f.render_stateful_widget(list, area, &mut app.list_state);
+    f.render_stateful_widget(list, area, &mut view_state);
 }
 
-fn mail_row(app: &App, m: &Mail, thread_prefix: &str, width: usize) -> ListItem<'static> {
+fn mail_row(
+    app: &App,
+    m: &Mail,
+    thread_prefix: &str,
+    width: usize,
+    today: chrono::NaiveDate,
+    code_cutoff: chrono::DateTime<Local>,
+) -> ListItem<'static> {
     let checked = app.is_checked(m);
     let dot = if checked {
         Span::styled("✓", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
@@ -307,7 +348,7 @@ fn mail_row(app: &App, m: &Mail, thread_prefix: &str, width: usize) -> ListItem<
     let acct = app.accounts.iter().find(|a| a.id == m.account);
     let acct_style = theme::account_tag_style(acct.and_then(|a| a.color.as_deref()));
 
-    let time_str = if m.date.date_naive() == Local::now().date_naive() {
+    let time_str = if m.date.date_naive() == today {
         m.date.format("%H:%M").to_string()
     } else {
         m.date.format("%m-%d").to_string()
@@ -357,7 +398,7 @@ fn mail_row(app: &App, m: &Mail, thread_prefix: &str, width: usize) -> ListItem<
     }
     if !code_str.is_empty() {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled(code_str.to_string(), theme::code_style(app.is_code_expired(m))));
+        spans.push(Span::styled(code_str.to_string(), theme::code_style(m.date < code_cutoff)));
     } else if has_link {
         spans.push(Span::raw(" "));
         spans.push(Span::styled("🔗", theme::link_style()));
@@ -368,17 +409,77 @@ fn mail_row(app: &App, m: &Mail, thread_prefix: &str, width: usize) -> ListItem<
 
 fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     let focused = app.focus == Focus::Preview;
-    let Some(mail) = app.selected_mail().cloned() else {
-        app.preview_max_scroll = 0;
-        let block = pane_block("正文".into(), focused);
-        f.render_widget(Paragraph::new("未选中邮件").style(theme::muted()).block(block), area);
-        return;
-    };
-
     let inner_w = area.width.saturating_sub(2).max(10) as usize;
     let inner_h = area.height.saturating_sub(2) as usize;
 
-    let mut lines: Vec<Line> = Vec::new();
+    let cache_key = {
+        let Some(mail) = app.selected_mail() else {
+            app.preview_max_scroll = 0;
+            let block = pane_block("正文".into(), focused);
+            f.render_widget(Paragraph::new("未选中邮件").style(theme::muted()).block(block), area);
+            return;
+        };
+        PreviewCacheKey {
+            mail_key: App::mail_key(mail),
+            inner_w,
+            show_raw_headers: app.show_raw_headers,
+            code_candidate_idx: app.code_candidate_idx,
+            flagged: mail.flagged,
+            truncated: mail.truncated,
+            body_len: mail.body.len(),
+        }
+    };
+
+    let cache_hit = app.preview_cache.as_ref().is_some_and(|c| c.key == cache_key);
+    if !cache_hit {
+        if let Some(mail) = app.selected_mail() {
+            let headers_owned = if app.show_raw_headers { Some(app.load_headers_for(mail)) } else { None };
+            let (lines, wrapped_rows) = build_preview_lines(mail, inner_w, app.code_candidate_idx, headers_owned.as_deref());
+            app.preview_cache = Some(PreviewCache { key: cache_key, lines, wrapped_rows });
+        }
+    }
+
+    let Some(cached) = app.preview_cache.as_ref() else { return };
+    let max_scroll = cached.wrapped_rows.saturating_sub(inner_h) as u16;
+    app.preview_max_scroll = max_scroll;
+    if app.preview_scroll > max_scroll {
+        app.preview_scroll = max_scroll;
+    }
+
+    let pct = if max_scroll == 0 {
+        String::new()
+    } else {
+        format!(" {}%", ((app.preview_scroll as usize) * 100 / (max_scroll as usize)).min(100))
+    };
+    let title = if app.preview_zoom {
+        format!("正文{pct} · 全屏 [z/Esc 返回]")
+    } else {
+        format!("正文{pct}")
+    };
+
+    // 零字符串拷贝：从缓存的 Line<'static> 借用 &str 视图送入 Paragraph
+    let view_lines: Vec<Line<'_>> = cached
+        .lines
+        .iter()
+        .map(|l| {
+            let spans: Vec<Span<'_>> = l.spans.iter().map(|s| Span::styled(s.content.as_ref(), s.style)).collect();
+            Line::from(spans)
+        })
+        .collect();
+    let p = Paragraph::new(view_lines)
+        .block(pane_block(title, focused))
+        .wrap(Wrap { trim: false })
+        .scroll((app.preview_scroll, 0));
+    f.render_widget(p, area);
+}
+
+fn build_preview_lines(
+    mail: &Mail,
+    inner_w: usize,
+    code_candidate_idx: usize,
+    raw_headers_view: Option<&str>,
+) -> (Vec<Line<'static>>, usize) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(vec![
         Span::styled("From: ", theme::muted()),
         Span::styled(mail.from.display(), Style::default().add_modifier(Modifier::BOLD)),
@@ -399,7 +500,7 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
     ]));
 
     if !mail.codes.is_empty() {
-        let active_idx = app.code_candidate_idx.min(mail.codes.len() - 1);
+        let active_idx = code_candidate_idx.min(mail.codes.len() - 1);
         let mut spans = vec![Span::styled("Code: ", theme::muted())];
         for (i, c) in mail.codes.iter().enumerate() {
             if i > 0 {
@@ -435,14 +536,18 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
 
     lines.push(Line::from(Span::styled("─".repeat(inner_w.saturating_sub(2)), theme::muted())));
 
-    if app.show_raw_headers {
-        for l in mail.raw_headers.lines() {
-            lines.push(Line::from(Span::styled(l.to_string(), theme::muted())));
+    if let Some(hdrs) = raw_headers_view {
+        if hdrs.is_empty() {
+            lines.push(Line::from(Span::styled("(无原始邮件头)", theme::muted())));
+        } else {
+            for l in hdrs.lines() {
+                lines.push(Line::from(Span::styled(l.to_string(), theme::muted())));
+            }
         }
     } else {
         let active_code = mail
             .codes
-            .get(app.code_candidate_idx)
+            .get(code_candidate_idx)
             .or_else(|| mail.codes.first())
             .map(|c| c.value.as_str());
 
@@ -492,28 +597,7 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
             if w == 0 { 1 } else { w.div_ceil(inner_w) }
         })
         .sum();
-    let max_scroll = wrapped_rows.saturating_sub(inner_h) as u16;
-    app.preview_max_scroll = max_scroll;
-    if app.preview_scroll > max_scroll {
-        app.preview_scroll = max_scroll;
-    }
-
-    let pct = if max_scroll == 0 {
-        String::new()
-    } else {
-        format!(" {}%", ((app.preview_scroll as usize) * 100 / (max_scroll as usize)).min(100))
-    };
-    let title = if app.preview_zoom {
-        format!("正文{pct} · 全屏 [z/Esc 返回]")
-    } else {
-        format!("正文{pct}")
-    };
-
-    let p = Paragraph::new(lines)
-        .block(pane_block(title, focused))
-        .wrap(Wrap { trim: false })
-        .scroll((app.preview_scroll, 0));
-    f.render_widget(p, area);
+    (lines, wrapped_rows)
 }
 
 fn draw_bottombar(f: &mut Frame, app: &App, area: Rect) {

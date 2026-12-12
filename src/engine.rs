@@ -9,10 +9,10 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::account::{Account, AuthMode};
-use crate::imap::conn::{friendly, FriendlyError};
+use crate::imap::conn::{friendly, FriendlyError, SessionPool};
 use crate::imap::idle::{run_idle_session_loop, IdleLoopExit};
 use crate::imap::ops;
-use crate::imap::sync::{fetch_account, fetch_single_folder, test_login, FetchOptions, FolderCursor};
+use crate::imap::sync::{fetch_account, fetch_single_folder_pooled, test_login, FetchOptions, FolderCursor};
 use crate::mail::{FolderInfo, FolderKind, Mail};
 use crate::secret::Resolver;
 use crate::store::{CacheDb, SyncStateRow};
@@ -113,6 +113,7 @@ pub struct Engine {
     per_host_limit: usize,
     host_sems: Mutex<HashMap<String, Arc<Semaphore>>>,
     backoff: Mutex<HashMap<String, BackoffEntry>>,
+    pool: SessionPool,
     resolver: Arc<Resolver>,
     cache: Option<Arc<CacheDb>>,
 }
@@ -128,6 +129,7 @@ impl Engine {
             per_host_limit: per_host.max(1),
             host_sems: Mutex::new(HashMap::new()),
             backoff: Mutex::new(HashMap::new()),
+            pool: SessionPool::new(),
             resolver,
             cache,
         }
@@ -185,29 +187,86 @@ impl Engine {
         next
     }
 
-    fn persist_fetch(&self, account_id: &str, mails: &[Mail], cursors: &HashMap<String, FolderCursor>, folders: &[FolderInfo], flag_updates: &[(String, u32, bool, bool)]) {
-        let Some(db) = &self.cache else { return };
-        if !folders.is_empty() {
-            let _ = db.save_folders(account_id, folders);
+    /// 在 blocking 线程池异步落盘 SQLite，不阻塞 tokio 网络与 TUI 渲染线程。
+    /// 若开启了缓存，落盘的同时会返回一份剥离了 raw_html / raw_headers 的轻量列表供 UI 常驻内存。
+    async fn persist_fetch_async(
+        &self,
+        account_id: &str,
+        mut mails: Vec<Mail>,
+        cursors: HashMap<String, FolderCursor>,
+        folders: Vec<FolderInfo>,
+        flag_updates: Vec<(String, u32, bool, bool)>,
+    ) -> Vec<Mail> {
+        let Some(db) = self.cache.clone() else { return mails };
+        let acct = account_id.to_string();
+        let to_store = mails.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if !folders.is_empty() {
+                let _ = db.save_folders(&acct, &folders);
+            }
+            if !to_store.is_empty() {
+                let _ = db.upsert_mails(&to_store);
+            }
+            for (f, c) in &cursors {
+                let _ = db.save_sync_state(
+                    &acct,
+                    f,
+                    &SyncStateRow {
+                        uidvalidity: c.uidvalidity,
+                        min_seq: c.min_seq,
+                        max_uid: c.max_uid,
+                        exists_count: c.exists,
+                    },
+                );
+            }
+            for (f, uid, unread, flagged) in &flag_updates {
+                let _ = db.update_flags(&acct, f, *uid, Some(*unread), Some(*flagged));
+            }
+        })
+        .await;
+        // 既然已经落盘 SQLite，从常驻内存中剥离大体积 raw_html / raw_headers（按 o / s 时 0.05ms 按需读取）
+        for m in &mut mails {
+            m.raw_html = None;
+            m.raw_headers.clear();
+            m.raw_headers.shrink_to_fit();
+            m.emphasis.clear();
+            m.emphasis.shrink_to_fit();
         }
-        if !mails.is_empty() {
-            let _ = db.upsert_mails(mails);
-        }
-        for (f, c) in cursors {
-            let _ = db.save_sync_state(
-                account_id,
-                f,
-                &SyncStateRow {
-                    uidvalidity: c.uidvalidity,
-                    min_seq: c.min_seq,
-                    max_uid: c.max_uid,
-                    exists_count: c.exists,
-                },
-            );
-        }
-        for (f, uid, unread, flagged) in flag_updates {
-            let _ = db.update_flags(account_id, f, *uid, Some(*unread), Some(*flagged));
-        }
+        mails
+    }
+
+    fn spawn_persist_bg(
+        &self,
+        account_id: String,
+        mails: Vec<Mail>,
+        cursors: HashMap<String, FolderCursor>,
+        folders: Vec<FolderInfo>,
+        flag_updates: Vec<(String, u32, bool, bool)>,
+    ) {
+        let Some(db) = self.cache.clone() else { return };
+        tokio::task::spawn_blocking(move || {
+            if !folders.is_empty() {
+                let _ = db.save_folders(&account_id, &folders);
+            }
+            if !mails.is_empty() {
+                let _ = db.upsert_mails(&mails);
+            }
+            for (f, c) in &cursors {
+                let _ = db.save_sync_state(
+                    &account_id,
+                    f,
+                    &SyncStateRow {
+                        uidvalidity: c.uidvalidity,
+                        min_seq: c.min_seq,
+                        max_uid: c.max_uid,
+                        exists_count: c.exists,
+                    },
+                );
+            }
+            for (f, uid, unread, flagged) in &flag_updates {
+                let _ = db.update_flags(&account_id, f, *uid, Some(*unread), Some(*flagged));
+            }
+        });
     }
 
     /// 并发拉取一批账号。`use_cache_incremental = true` 且缓存存在时走增量同步（只拉新邮件 + FLAGS）。
@@ -275,11 +334,19 @@ impl Engine {
                 match fetch_account(&acct, &password, &acct_opts).await {
                     Ok(out) => {
                         engine.reset_backoff(&acct.id);
-                        engine.persist_fetch(&acct.id, &out.mails, &out.cursors, &out.folders, &out.flag_updates);
-                        let count = out.mails.len();
+                        let mails = engine
+                            .persist_fetch_async(
+                                &acct.id,
+                                out.mails,
+                                out.cursors.clone(),
+                                out.folders.clone(),
+                                out.flag_updates.clone(),
+                            )
+                            .await;
+                        let count = mails.len();
                         let _ = tx.send(EngineEvent::MailsArrived {
                             account: acct.id.clone(),
-                            mails: out.mails,
+                            mails,
                             max_uids: out.max_uids,
                             cursors: out.cursors,
                             folders: out.folders,
@@ -353,11 +420,13 @@ impl Engine {
                 };
                 match fetch_account(&acct, &password, &opts).await {
                     Ok(out) => {
-                        engine.persist_fetch(&acct.id, &out.mails, &out.cursors, &[], &[]);
-                        let count = out.mails.len();
+                        let mails = engine
+                            .persist_fetch_async(&acct.id, out.mails, out.cursors.clone(), vec![], vec![])
+                            .await;
+                        let count = mails.len();
                         let _ = tx.send(EngineEvent::MailsArrived {
                             account: acct.id.clone(),
-                            mails: out.mails,
+                            mails,
                             max_uids: out.max_uids,
                             cursors: out.cursors,
                             folders: vec![],
@@ -408,11 +477,13 @@ impl Engine {
                     return;
                 }
             };
-            match fetch_single_folder(&acct, &pw, &folder_raw, kind, limit, timeout).await {
+            match fetch_single_folder_pooled(Some(&engine.pool), &acct, &pw, &folder_raw, kind, limit, timeout).await {
                 Ok((mails, cursor)) => {
                     let mut cursors = HashMap::new();
                     cursors.insert(folder_raw.clone(), cursor);
-                    engine.persist_fetch(&acct.id, &mails, &cursors, &[], &[]);
+                    let mails = engine
+                        .persist_fetch_async(&acct.id, mails, cursors.clone(), vec![], vec![])
+                        .await;
                     let count = mails.len();
                     let _ = tx.send(EngineEvent::MailsArrived {
                         account: acct.id.clone(),
@@ -464,11 +535,11 @@ impl Engine {
                             return;
                         }
                     };
-                    match ops::server_search(&acct, &pw, "INBOX", FolderKind::Inbox, &q, limit_per_account, timeout).await {
+                    match ops::server_search(Some(&engine.pool), &acct, &pw, "INBOX", FolderKind::Inbox, &q, limit_per_account, timeout).await {
                         Ok(mails) => {
-                            if let Some(db) = &engine.cache {
-                                let _ = db.upsert_mails(&mails);
-                            }
+                            let mails = engine
+                                .persist_fetch_async(&acct.id, mails, HashMap::new(), vec![], vec![])
+                                .await;
                             let _ = tx.send(EngineEvent::SearchResults { account: acct.id, mails });
                         }
                         Err(e) => {
@@ -500,12 +571,18 @@ impl Engine {
                     return;
                 }
             };
-            match ops::set_seen(&acct, &pw, &folder, &uids, seen, timeout).await {
+            match ops::set_seen(Some(&engine.pool), &acct, &pw, &folder, &uids, seen, timeout).await {
                 Ok(()) => {
-                    if let Some(db) = &engine.cache {
-                        for &u in &uids {
-                            let _ = db.update_flags(&acct.id, &folder, u, Some(!seen), None);
-                        }
+                    if let Some(db) = engine.cache.clone() {
+                        let aid = acct.id.clone();
+                        let f = folder.clone();
+                        let us = uids.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for u in us {
+                                let _ = db.update_flags(&aid, &f, u, Some(!seen), None);
+                            }
+                        })
+                        .await;
                     }
                     let label = if seen { "已标为已读" } else { "已标为未读" };
                     let _ = tx.send(EngineEvent::OpDone { account: acct.id, message: format!("{label}（{} 封）", uids.len()) });
@@ -536,12 +613,18 @@ impl Engine {
                     return;
                 }
             };
-            match ops::set_flagged_batch(&acct, &pw, &folder, &uids, flagged, timeout).await {
+            match ops::set_flagged_batch(Some(&engine.pool), &acct, &pw, &folder, &uids, flagged, timeout).await {
                 Ok(()) => {
-                    if let Some(db) = &engine.cache {
-                        for &u in &uids {
-                            let _ = db.update_flags(&acct.id, &folder, u, None, Some(flagged));
-                        }
+                    if let Some(db) = engine.cache.clone() {
+                        let aid = acct.id.clone();
+                        let f = folder.clone();
+                        let us = uids.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for u in us {
+                                let _ = db.update_flags(&aid, &f, u, None, Some(flagged));
+                            }
+                        })
+                        .await;
                     }
                     let msg = if flagged {
                         format!("已标星 ★（{} 封）", uids.len())
@@ -576,12 +659,18 @@ impl Engine {
                     return;
                 }
             };
-            match ops::delete_mails(&acct, &pw, &folder, &uids, trash_folder.as_deref(), timeout).await {
+            match ops::delete_mails(Some(&engine.pool), &acct, &pw, &folder, &uids, trash_folder.as_deref(), timeout).await {
                 Ok(()) => {
-                    if let Some(db) = &engine.cache {
-                        for &u in &uids {
-                            let _ = db.delete_cached_mail(&acct.id, &folder, u);
-                        }
+                    if let Some(db) = engine.cache.clone() {
+                        let aid = acct.id.clone();
+                        let f = folder.clone();
+                        let us = uids.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for u in us {
+                                let _ = db.delete_cached_mail(&aid, &f, u);
+                            }
+                        })
+                        .await;
                     }
                     let _ = tx.send(EngineEvent::OpDone {
                         account: acct.id,
@@ -615,12 +704,18 @@ impl Engine {
                     return;
                 }
             };
-            match ops::move_mails(&acct, &pw, &folder, &uids, &dest, timeout).await {
+            match ops::move_mails(Some(&engine.pool), &acct, &pw, &folder, &uids, &dest, timeout).await {
                 Ok(()) => {
-                    if let Some(db) = &engine.cache {
-                        for &u in &uids {
-                            let _ = db.delete_cached_mail(&acct.id, &folder, u);
-                        }
+                    if let Some(db) = engine.cache.clone() {
+                        let aid = acct.id.clone();
+                        let f = folder.clone();
+                        let us = uids.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for u in us {
+                                let _ = db.delete_cached_mail(&aid, &f, u);
+                            }
+                        })
+                        .await;
                     }
                     let _ = tx.send(EngineEvent::OpDone {
                         account: acct.id,
@@ -653,12 +748,19 @@ impl Engine {
                     return;
                 }
             };
-            match ops::fetch_full_mail(&acct, &pw, &folder, kind, uid, timeout).await {
+            match ops::fetch_full_mail(Some(&engine.pool), &acct, &pw, &folder, kind, uid, timeout).await {
                 Ok(mail) => {
-                    if let Some(db) = &engine.cache {
-                        let _ = db.upsert_mails(std::slice::from_ref(&mail));
+                    let mut ui_mail = mail.clone();
+                    if let Some(db) = engine.cache.clone() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = db.upsert_mails(std::slice::from_ref(&mail));
+                        })
+                        .await;
+                        ui_mail.raw_html = None;
+                        ui_mail.raw_headers.clear();
+                        ui_mail.emphasis.clear();
                     }
-                    let _ = tx.send(EngineEvent::FullMailLoaded { account: acct.id, mail });
+                    let _ = tx.send(EngineEvent::FullMailLoaded { account: acct.id, mail: ui_mail });
                 }
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
@@ -686,7 +788,7 @@ impl Engine {
                     return;
                 }
             };
-            match ops::download_attachments(&acct, &pw, &folder, uid, &out_dir, timeout).await {
+            match ops::download_attachments(Some(&engine.pool), &acct, &pw, &folder, uid, &out_dir, timeout).await {
                 Ok(files) => {
                     let _ = tx.send(EngineEvent::AttachmentsSaved { account: acct.id, files });
                 }
@@ -722,7 +824,7 @@ impl Engine {
             match crate::smtp::send_mail_with_raw(&acct, &pw, &mail, timeout).await {
                 Ok((_, raw_mime)) => {
                     if acct.append_sent {
-                        let _ = ops::append_to_sent(&acct, &pw, sent_folder.as_deref(), &raw_mime, timeout).await;
+                        let _ = ops::append_to_sent(Some(&engine.pool), &acct, &pw, sent_folder.as_deref(), &raw_mime, timeout).await;
                     }
                     let _ = tx.send(EngineEvent::MailSent { account: acct.id, to: to_str });
                 }
@@ -789,11 +891,25 @@ impl Engine {
                             max_uids.insert("INBOX".to_string(), batch.cursor.max_uid);
                         }
                         cursors.insert("INBOX".to_string(), batch.cursor);
-                        eng_fetch.persist_fetch(&acct_id_fetch, &batch.mails, &cursors, &[], &batch.flag_updates);
+                        let mut ui_mails = batch.mails.clone();
+                        eng_fetch.spawn_persist_bg(
+                            acct_id_fetch.clone(),
+                            batch.mails,
+                            cursors.clone(),
+                            vec![],
+                            batch.flag_updates.clone(),
+                        );
+                        if eng_fetch.cache.is_some() {
+                            for m in &mut ui_mails {
+                                m.raw_html = None;
+                                m.raw_headers.clear();
+                                m.emphasis.clear();
+                            }
+                        }
                         tx_fetch
                             .send(EngineEvent::MailsArrived {
                                 account: acct_id_fetch.clone(),
-                                mails: batch.mails,
+                                mails: ui_mails,
                                 max_uids,
                                 cursors,
                                 folders: vec![],

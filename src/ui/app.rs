@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use ratatui::layout::Rect;
+use ratatui::text::Line;
 use ratatui::widgets::ListState;
 use tokio::sync::mpsc;
 
@@ -102,6 +103,24 @@ pub struct VisibleRow {
     pub thread_prefix: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewCacheKey {
+    pub mail_key: MailKey,
+    pub inner_w: usize,
+    pub show_raw_headers: bool,
+    pub code_candidate_idx: usize,
+    pub flagged: bool,
+    pub truncated: bool,
+    pub body_len: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewCache {
+    pub key: PreviewCacheKey,
+    pub lines: Vec<Line<'static>>,
+    pub wrapped_rows: usize,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PaneAreas {
     pub sidebar: Option<Rect>,
@@ -147,9 +166,11 @@ pub struct App {
     pub cli_filter: FilterArgs,
 
     pub list_idx: usize,
+    pub list_scroll_offset: usize,
     pub list_state: ListState,
     pub preview_scroll: u16,
     pub preview_max_scroll: u16,
+    pub preview_cache: Option<PreviewCache>,
     pub preview_zoom: bool,
     pub show_raw_headers: bool,
     pub show_help: bool,
@@ -174,6 +195,7 @@ pub struct App {
     pub last_sync_elapsed: Option<Duration>,
     pub sync_started_at: Option<Instant>,
     pub last_auto_refresh: Instant,
+    pub last_idle_full_refresh: Instant,
     pub fetch_num: Option<u32>,
     pub conn_timeout: Duration,
 
@@ -277,9 +299,11 @@ impl App {
             searching: false,
             cli_filter,
             list_idx: 0,
+            list_scroll_offset: 0,
             list_state: ListState::default(),
             preview_scroll: 0,
             preview_max_scroll: 0,
+            preview_cache: None,
             preview_zoom: false,
             show_raw_headers: false,
             show_help: false,
@@ -301,6 +325,7 @@ impl App {
             last_sync_elapsed: None,
             sync_started_at: None,
             last_auto_refresh: Instant::now(),
+            last_idle_full_refresh: Instant::now(),
             fetch_num,
             conn_timeout,
             toast: None,
@@ -506,6 +531,40 @@ impl App {
     pub fn is_code_expired(&self, mail: &Mail) -> bool {
         let cutoff = Local::now() - chrono::Duration::minutes(self.cfg.code_max_age_mins);
         mail.date < cutoff
+    }
+
+    /// 延迟按需加载 HTML 原文（内存无时直接 0.05ms 查 SQLite）
+    pub fn load_html_for(&self, mail: &Mail) -> Option<String> {
+        if let Some(h) = &mail.raw_html {
+            return Some(h.clone());
+        }
+        if !mail.has_html {
+            return None;
+        }
+        self.engine
+            .cache()
+            .and_then(|db| db.load_raw_html(&mail.account, &mail.folder_raw, mail.uid).ok())
+            .flatten()
+    }
+
+    /// 延迟按需加载原始邮件头（内存为空时直接 0.05ms 查 SQLite）
+    pub fn load_headers_for(&self, mail: &Mail) -> String {
+        if !mail.raw_headers.is_empty() {
+            return mail.raw_headers.clone();
+        }
+        self.engine
+            .cache()
+            .and_then(|db| db.load_raw_headers(&mail.account, &mail.folder_raw, mail.uid).ok())
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    pub fn has_active_spinner(&self) -> bool {
+        self.summary_counts().2 > 0
+            || self.loading_more_pending > 0
+            || self.sending_pending > 0
+            || self.op_pending > 0
+            || self.searching_server
     }
 }
 

@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::app::{App, ConfirmAction, FolderChoice, FolderView, MailKey, SidebarItem};
 use crate::account::Account;
+use crate::engine::IdleStatus;
 use crate::imap::sync::FetchOptions;
 use crate::mail::{FolderKind, Mail};
 use crate::modes::list::Query;
@@ -20,6 +21,7 @@ impl App {
         }
         self.sync_started_at = Some(Instant::now());
         self.last_auto_refresh = Instant::now();
+        self.last_idle_full_refresh = Instant::now();
         let accounts = self.accounts.clone();
         let opts = FetchOptions {
             inbox_limit: self.fetch_num.unwrap_or(self.cfg.fetch_per_folder),
@@ -31,6 +33,41 @@ impl App {
         let tx = self.ev_tx.clone();
         tokio::spawn(async move {
             engine.sync_accounts(&accounts, &opts, None, !force, !force, tx).await;
+        });
+    }
+
+    /// 智能定时自动刷新：IDLE 在线的账号跳过每 60s 重复握手，仅每 5 分钟顺手全刷一次垃圾箱与兜底
+    pub(super) fn trigger_auto_refresh(&mut self) {
+        self.last_auto_refresh = Instant::now();
+        let full_sweep_interval = Duration::from_secs((self.cfg.refresh_secs * 5).max(300));
+        let do_full_sweep = self.last_idle_full_refresh.elapsed() >= full_sweep_interval;
+
+        let targets: Vec<Account> = if do_full_sweep {
+            self.last_idle_full_refresh = Instant::now();
+            self.accounts.clone()
+        } else {
+            self.accounts
+                .iter()
+                .filter(|a| self.idle_states.get(&a.id) != Some(&IdleStatus::Active))
+                .cloned()
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return;
+        }
+
+        self.sync_started_at = Some(Instant::now());
+        let opts = FetchOptions {
+            inbox_limit: self.fetch_num.unwrap_or(self.cfg.fetch_per_folder),
+            junk_limit: self.cfg.fetch_junk,
+            timeout: self.conn_timeout,
+            ..Default::default()
+        };
+        let engine = Arc::clone(&self.engine);
+        let tx = self.ev_tx.clone();
+        tokio::spawn(async move {
+            engine.sync_accounts(&targets, &opts, None, true, true, tx).await;
         });
     }
 
@@ -603,7 +640,7 @@ impl App {
     }
 
     pub(super) fn open_html(&mut self) {
-        let html = self.selected_mail().and_then(|m| m.raw_html.clone());
+        let html = self.selected_mail().and_then(|m| self.load_html_for(m));
         match html {
             Some(h) => match sys::open_html_preview(&h) {
                 Ok(p) => {

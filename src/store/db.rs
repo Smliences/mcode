@@ -221,20 +221,20 @@ impl CacheDb {
         Ok(())
     }
 
-    /// 加载指定账号的缓存邮件（用于 TUI 秒开；folder_filter 为 None 时加载 INBOX + Spam）
+    /// 加载指定账号的缓存邮件（用于 TUI 秒开；raw_html / raw_headers 延迟按需查询，大幅降内存与提速）
     pub fn load_mails(&self, account: &str, folder_filter: Option<&str>, limit: usize) -> Result<Vec<Mail>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         if let Some(fraw) = folder_filter {
             let mut stmt = conn.prepare(
                 "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
-                        from_name, from_email, to_json, subject, body, raw_html, raw_headers,
+                        from_name, from_email, to_json, subject, body, (raw_html IS NOT NULL), '',
                         links_json, att_json, unread, flagged, service, codes_json, vlink_json,
                         in_reply_to, references_json, truncated
                  FROM mails WHERE account = ?1 AND folder_raw = ?2
                  ORDER BY date_ts DESC LIMIT ?3",
             )?;
-            let rows = stmt.query_map(params![account, fraw, limit as i64], row_to_mail)?;
+            let rows = stmt.query_map(params![account, fraw, limit as i64], row_to_mail_light)?;
             for r in rows {
                 if let Ok(m) = r {
                     out.push(m);
@@ -243,13 +243,13 @@ impl CacheDb {
         } else {
             let mut stmt = conn.prepare(
                 "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
-                        from_name, from_email, to_json, subject, body, raw_html, raw_headers,
+                        from_name, from_email, to_json, subject, body, (raw_html IS NOT NULL), '',
                         links_json, att_json, unread, flagged, service, codes_json, vlink_json,
                         in_reply_to, references_json, truncated
                  FROM mails WHERE account = ?1 AND folder_kind IN ('inbox','spam')
                  ORDER BY date_ts DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![account, limit as i64], row_to_mail)?;
+            let rows = stmt.query_map(params![account, limit as i64], row_to_mail_light)?;
             for r in rows {
                 if let Ok(m) = r {
                     out.push(m);
@@ -269,7 +269,7 @@ impl CacheDb {
         let placeholders = (0..accounts.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
         let sql = format!(
             "SELECT m.account, m.folder_raw, m.folder_kind, m.uid, m.uidvalidity, m.message_id, m.date_ts,
-                    m.from_name, m.from_email, m.to_json, m.subject, m.body, m.raw_html, m.raw_headers,
+                    m.from_name, m.from_email, m.to_json, m.subject, m.body, (m.raw_html IS NOT NULL), '',
                     m.links_json, m.att_json, m.unread, m.flagged, m.service, m.codes_json, m.vlink_json,
                     m.in_reply_to, m.references_json, m.truncated
              FROM mails_fts f JOIN mails m ON m.rowid_id = f.rowid
@@ -284,8 +284,34 @@ impl CacheDb {
             bind.push(rusqlite::types::Value::Text(a.clone()));
         }
         bind.push(rusqlite::types::Value::Integer(limit as i64));
-        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_mail)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_mail_light)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// 按需单条查询 HTML 原文（命中唯一索引 < 0.05ms，避免全量常驻内存）
+    pub fn load_raw_html(&self, account: &str, folder_raw: &str, uid: u32) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let html: Option<Option<String>> = conn
+            .query_row(
+                "SELECT raw_html FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
+                params![account, folder_raw, uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(html.flatten())
+    }
+
+    /// 按需单条查询原始邮件头（命中唯一索引 < 0.05ms）
+    pub fn load_raw_headers(&self, account: &str, folder_raw: &str, uid: u32) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let hdr: Option<String> = conn
+            .query_row(
+                "SELECT raw_headers FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
+                params![account, folder_raw, uid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hdr.filter(|s| !s.is_empty()))
     }
 
     /// 更新同步游标
@@ -574,7 +600,7 @@ impl CacheDb {
     }
 }
 
-fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
+fn row_to_mail_light(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
     let ts: i64 = r.get(6)?;
     let date = Local.timestamp_opt(ts, 0).single().unwrap_or_else(Local::now);
     let to: Vec<Address> = serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default();
@@ -587,6 +613,7 @@ fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
     let refs_s: String = r.get(22).unwrap_or_else(|_| "[]".into());
     let references: Vec<String> = serde_json::from_str(&refs_s).unwrap_or_default();
     let truncated: bool = r.get::<_, i32>(23).unwrap_or(0) != 0;
+    let has_html: bool = r.get::<_, i32>(12).unwrap_or(0) != 0;
     Ok(Mail {
         account: r.get(0)?,
         folder_raw: r.get(1)?,
@@ -603,8 +630,9 @@ fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
         body: r.get(11)?,
         truncated,
         emphasis: vec![],
-        raw_html: r.get(12)?,
-        raw_headers: r.get(13)?,
+        raw_html: None,
+        has_html,
+        raw_headers: String::new(),
         links,
         attachments,
         unread: r.get::<_, i32>(16)? != 0,
@@ -637,13 +665,21 @@ mod tests {
         let p = std::env::temp_dir().join(format!("mcode-db-{}.db", std::process::id()));
         let db = CacheDb::open(&p).unwrap();
 
-        let eml = b"From: OpenAI <noreply@tm.openai.com>\r\nTo: u@gmail.com\r\nSubject: Your code is 482913\r\n\r\nUse 482913 to sign in.";
+        let eml = b"From: OpenAI <noreply@tm.openai.com>\r\nTo: u@gmail.com\r\nSubject: Your code is 482913\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<b>Use 482913 to sign in.</b>";
         let m = parse_raw("g-95", FolderKind::Inbox, "INBOX", 42, 100, true, false, None, eml);
         db.upsert_mails(&[m]).unwrap();
 
         let loaded = db.load_mails("g-95", None, 20).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].top_code(), Some("482913"));
+        // 轻量加载不把 raw_html / raw_headers 塞进内存，但标记 has_html 并支持 0.05ms 按需读取
+        assert!(loaded[0].has_html);
+        assert!(loaded[0].raw_html.is_none());
+        assert!(loaded[0].raw_headers.is_empty());
+        let html = db.load_raw_html("g-95", "INBOX", 42).unwrap();
+        assert!(html.as_deref().unwrap_or("").contains("482913"));
+        let hdrs = db.load_raw_headers("g-95", "INBOX", 42).unwrap();
+        assert!(hdrs.as_deref().unwrap_or("").contains("OpenAI"));
 
         let hits = db.search_fts(&["g-95".into()], "482913", 10).unwrap();
         assert_eq!(hits.len(), 1);

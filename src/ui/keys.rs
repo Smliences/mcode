@@ -68,7 +68,7 @@ impl App {
                         self.focus = Focus::List;
                         if row > r.y && row + 1 < r.y + r.height {
                             let rel = (row - r.y - 1) as usize;
-                            let target = self.list_state.offset() + rel;
+                            let target = self.list_scroll_offset + rel;
                             if target < self.visible_len() {
                                 self.list_idx = target;
                                 self.list_state.select(Some(target));

@@ -1,17 +1,16 @@
-//! TUI 生命周期、鼠标捕获、$EDITOR 切换与零延迟 tokio::select! 事件循环。
+//! TUI 生命周期、鼠标捕获、$EDITOR 切换与零空转事件驱动主循环（EventStream + 动态休眠，静止待机 0% CPU）。
 
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, EventStream};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use futures::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use tokio::sync::mpsc;
 
 use super::app::{App, ConfirmSend};
 use crate::account::Account;
@@ -40,34 +39,7 @@ pub async fn run(
     let mut app = App::new(cfg, accounts, engine, cli_filter, fetch_num, conn_timeout);
     app.trigger_sync(false);
 
-    let (in_tx, in_rx) = mpsc::unbounded_channel::<Event>();
-    let paused = Arc::new(AtomicBool::new(false));
-    let in_poll = Arc::new(AtomicBool::new(false));
-    {
-        let paused = Arc::clone(&paused);
-        let in_poll = Arc::clone(&in_poll);
-        std::thread::spawn(move || loop {
-            if paused.load(Ordering::Acquire) {
-                in_poll.store(false, Ordering::Release);
-                std::thread::sleep(Duration::from_millis(15));
-                continue;
-            }
-            in_poll.store(true, Ordering::Release);
-            match event::poll(Duration::from_millis(40)) {
-                Ok(true) => {
-                    if let Ok(ev) = event::read() {
-                        if in_tx.send(ev).is_err() {
-                            break;
-                        }
-                    }
-                }
-                Ok(false) => {}
-                Err(_) => break,
-            }
-        });
-    }
-
-    let res = event_loop(&mut terminal, &mut app, in_rx, &paused, &in_poll, mouse_enabled).await;
+    let res = event_loop(&mut terminal, &mut app, mouse_enabled).await;
 
     for h in app.idle_handles.drain(..) {
         h.abort();
@@ -87,29 +59,46 @@ pub async fn run(
     Ok(0)
 }
 
+/// 动态计算下一次需要唤醒主循环的精确时间点；完全静止时睡到下一次自动刷新或无限等待（0 唤醒、0% CPU）
+fn next_wakeup(app: &App) -> Option<tokio::time::Instant> {
+    let now = Instant::now();
+    let mut earliest: Option<Instant> = None;
+    let mut consider = |t: Instant| {
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(t),
+            None => t,
+        });
+    };
+
+    if app.has_active_spinner() {
+        consider(now + Duration::from_millis(150));
+    }
+    if let Some((_, until)) = app.toast {
+        consider(until);
+    }
+    if app.watching {
+        consider(app.watch_last_poll + Duration::from_secs(app.cfg.poll_secs.max(1)));
+    } else if app.cfg.refresh_secs > 0 {
+        consider(app.last_auto_refresh + Duration::from_secs(app.cfg.refresh_secs));
+    }
+
+    earliest.map(tokio::time::Instant::from_std)
+}
+
 async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
-    mut in_rx: mpsc::UnboundedReceiver<Event>,
-    paused: &AtomicBool,
-    in_poll: &AtomicBool,
     mouse_enabled: bool,
 ) -> Result<()> {
-    let mut tick = tokio::time::interval(Duration::from_millis(150));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut term_stream = EventStream::new();
 
     app.ensure_visible_fresh();
     terminal.draw(|f| super::render::draw(f, app))?;
 
     loop {
         if let Some((acct_idx, draft, draft_id)) = app.pending_editor.take() {
-            paused.store(true, Ordering::Release);
-            for _ in 0..10 {
-                if !in_poll.load(Ordering::Acquire) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            // 释放异步终端流，把 TTY 完整交还给外部 $EDITOR
+            drop(term_stream);
             if mouse_enabled {
                 let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
             }
@@ -127,8 +116,7 @@ async fn event_loop(
                 let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
             }
             terminal.clear()?;
-            while in_rx.try_recv().is_ok() {}
-            paused.store(false, Ordering::Release);
+            term_stream = EventStream::new();
 
             match edit_res {
                 Ok(mail) => {
@@ -148,21 +136,27 @@ async fn event_loop(
         }
 
         let mut need_draw = false;
+        let deadline = next_wakeup(app);
+        let sleep_fut = async move {
+            match deadline {
+                Some(d) => tokio::time::sleep_until(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
             biased;
 
-            Some(ev) = in_rx.recv() => {
-                if process_term_event(app, ev) {
-                    return Ok(());
-                }
-                while app.pending_editor.is_none() {
-                    let Ok(ev) = in_rx.try_recv() else { break };
-                    if process_term_event(app, ev) {
-                        return Ok(());
+            maybe_ev = term_stream.next() => {
+                match maybe_ev {
+                    Some(Ok(ev)) => {
+                        if process_term_event(app, ev) {
+                            return Ok(());
+                        }
+                        need_draw = true;
                     }
+                    Some(Err(_)) | None => return Ok(()),
                 }
-                need_draw = true;
             }
 
             Some(ev) = app.ev_rx.recv() => {
@@ -173,19 +167,14 @@ async fn event_loop(
                 need_draw = true;
             }
 
-            _ = tick.tick() => {
+            _ = sleep_fut => {
                 if let Some((_, until)) = app.toast {
                     if Instant::now() >= until {
                         app.toast = None;
                         need_draw = true;
                     }
                 }
-                if app.summary_counts().2 > 0
-                    || app.loading_more_pending > 0
-                    || app.sending_pending > 0
-                    || app.op_pending > 0
-                    || app.searching_server
-                {
+                if app.has_active_spinner() {
                     app.spinner_frame = app.spinner_frame.wrapping_add(1);
                     need_draw = true;
                 }
@@ -197,7 +186,7 @@ async fn event_loop(
                 }
                 if !app.watching && app.cfg.refresh_secs > 0 && app.last_auto_refresh.elapsed() >= Duration::from_secs(app.cfg.refresh_secs) {
                     if app.summary_counts().2 == 0 {
-                        app.trigger_sync(false);
+                        app.trigger_auto_refresh();
                         need_draw = true;
                     }
                 }

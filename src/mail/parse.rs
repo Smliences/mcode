@@ -41,6 +41,7 @@ pub fn parse_raw(
             truncated,
             emphasis: vec![],
             raw_html: None,
+            has_html: false,
             raw_headers,
             links: vec![],
             attachments: vec![],
@@ -105,6 +106,7 @@ pub fn parse_raw(
     }
 
     let raw_html = if html_parts.is_empty() { None } else { Some(html_parts.join("\n")) };
+    let has_html = raw_html.is_some();
     let emphasis = raw_html.as_deref().map(extract_html_emphasis).unwrap_or_default();
 
     let body = if !text_parts.is_empty() {
@@ -161,6 +163,7 @@ pub fn parse_raw(
         truncated,
         emphasis,
         raw_html,
+        has_html,
         raw_headers,
         links,
         attachments,
