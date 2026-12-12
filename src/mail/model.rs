@@ -127,6 +127,8 @@ fn decode_mutf7_chunk(b64: &str) -> Option<String> {
     if raw.len() % 2 != 0 {
         raw.pop();
     }
+    // 用 chunks_exact 而非 as_chunks：后者 Rust 1.88 才稳定，会让从源码编译的最低版本被动抬高
+    #[allow(clippy::chunks_exact_to_as_chunks)]
     let u16s: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
     String::from_utf16(&u16s).ok()
 }

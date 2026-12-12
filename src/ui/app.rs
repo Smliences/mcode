@@ -352,7 +352,9 @@ impl App {
             return;
         }
         let q = Query::parse(&self.search_input);
+        // 非会话串模式预先把排序键（时间）取出来，避免排序比较函数里反复查 HashMap + 取 Vec 元素
         let mut flat: Vec<(String, usize)> = Vec::new();
+        let mut keyed: Vec<(chrono::DateTime<Local>, String, usize)> = Vec::new();
         for a in &self.accounts {
             if !self.account_in_active_filter(a) {
                 continue;
@@ -378,7 +380,11 @@ impl App {
                     if !q.matches(m) {
                         continue;
                     }
-                    flat.push((a.id.clone(), i));
+                    if self.threaded {
+                        flat.push((a.id.clone(), i));
+                    } else {
+                        keyed.push((m.date, a.id.clone(), i));
+                    }
                 }
             }
         }
@@ -386,14 +392,11 @@ impl App {
         if self.threaded {
             self.visible_cache = build_threaded_rows(&flat, &self.mails_by_account);
         } else {
-            flat.sort_by(|(a1, i1), (a2, i2)| {
-                let d1 = self.mails_by_account.get(a1).and_then(|v| v.get(*i1)).map(|m| m.date);
-                let d2 = self.mails_by_account.get(a2).and_then(|v| v.get(*i2)).map(|m| m.date);
-                d2.cmp(&d1)
-            });
-            self.visible_cache = flat
+            // 稳定排序：同一秒到达的多封邮件保持原有（账号顺序, 下标）次序，避免列表抖动
+            keyed.sort_by_key(|t| std::cmp::Reverse(t.0));
+            self.visible_cache = keyed
                 .into_iter()
-                .map(|(account, index)| VisibleRow { account, index, thread_prefix: String::new() })
+                .map(|(_, account, index)| VisibleRow { account, index, thread_prefix: String::new() })
                 .collect();
         }
         self.visible_dirty = false;
@@ -673,7 +676,7 @@ pub fn build_threaded_rows(flat: &[(String, usize)], mails_by_account: &HashMap<
             (latest_ts, members)
         })
         .collect();
-    threads.sort_by(|a, b| b.0.cmp(&a.0));
+    threads.sort_by_key(|t| std::cmp::Reverse(t.0));
 
     let mut out = Vec::with_capacity(n);
     for (_, members) in threads {
@@ -707,11 +710,7 @@ pub fn normalize_subject(s: &str) -> String {
             Some(&cur[3..])
         } else if let Some(r) = cur.strip_prefix("回复:").or_else(|| cur.strip_prefix("回复：")) {
             Some(r)
-        } else if let Some(r) = cur.strip_prefix("转发:").or_else(|| cur.strip_prefix("转发：")) {
-            Some(r)
-        } else {
-            None
-        };
+        } else { cur.strip_prefix("转发:").or_else(|| cur.strip_prefix("转发：")) };
         match stripped {
             Some(rest) => cur = rest.trim(),
             None => break,

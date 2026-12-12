@@ -14,6 +14,9 @@ use super::sync::FETCH_QUERY;
 use crate::account::Account;
 use crate::mail::{parse::parse_raw, FolderKind, Mail};
 
+/// IMAP 单封原始拉取结果：(uid, unread, flagged, INTERNALDATE, 原始邮件字节)
+pub type RawMailFetch = (u32, bool, bool, Option<chrono::DateTime<Local>>, Vec<u8>);
+
 fn join_uids(uids: &[u32]) -> String {
     uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",")
 }
@@ -239,7 +242,7 @@ pub async fn fetch_full_mail(
 ) -> Result<Mail> {
     let fut = async {
         let mut session = acquire_session(pool, acct, password, timeout).await?;
-        let res: Result<(u32, bool, bool, Option<chrono::DateTime<Local>>, Vec<u8>)> = async {
+        let res: Result<RawMailFetch> = async {
             let mb = session.examine(folder).await.with_context(|| format!("EXAMINE {folder}"))?;
             let uidvalidity = mb.uid_validity.unwrap_or(0);
             let stream = session
@@ -331,6 +334,7 @@ pub async fn download_attachments(
 }
 
 /// 服务端 IMAP UID SEARCH，按时间拉回最新最多 limit 封命中邮件
+#[allow(clippy::too_many_arguments)] // 一次服务端搜索的完整上下文
 pub async fn server_search(
     pool: Option<&SessionPool>,
     acct: &Account,
@@ -343,7 +347,7 @@ pub async fn server_search(
 ) -> Result<Vec<Mail>> {
     let fut = async {
         let mut session = acquire_session(pool, acct, password, timeout).await?;
-        let res: Result<(u32, Vec<(u32, bool, bool, Option<chrono::DateTime<Local>>, Vec<u8>)>)> = async {
+        let res: Result<(u32, Vec<RawMailFetch>)> = async {
             let mb = session.examine(folder).await.with_context(|| format!("EXAMINE {folder}"))?;
             let uidvalidity = mb.uid_validity.unwrap_or(0);
 
@@ -398,7 +402,7 @@ pub async fn server_search(
         })
         .await
         .unwrap_or_default();
-        mails.sort_by(|a, b| b.date.cmp(&a.date));
+        mails.sort_by_key(|a| std::cmp::Reverse(a.date));
         Ok::<Vec<Mail>, anyhow::Error>(mails)
     };
     match tokio::time::timeout(timeout, fut).await {

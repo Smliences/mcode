@@ -457,6 +457,14 @@ async fn send_cmd(r: &mut BufReader<Stream>, cmd: &str, expect: &[u16]) -> Resul
     Ok(resp)
 }
 
+/// 从 SMTP 响应行提取 3 位状态码。
+///
+/// 用 `get(..3)` 而不是 `[..3]`：服务端若返回非 ASCII 文本，
+/// 第 3 个字节可能落在字符中间，直接切片会 panic（release 是 abort）。
+fn parse_reply_code(line: &str) -> Option<u16> {
+    line.get(..3)?.parse().ok()
+}
+
 async fn read_smtp_reply(r: &mut BufReader<Stream>) -> Result<(u16, String)> {
     let mut full = String::new();
     let mut code = 0u16;
@@ -467,10 +475,8 @@ async fn read_smtp_reply(r: &mut BufReader<Stream>) -> Result<(u16, String)> {
             return Err(anyhow!("SMTP 连接意外关闭"));
         }
         let trimmed = line.trim_end_matches(['\r', '\n']);
-        if trimmed.len() >= 3 {
-            if let Ok(c) = trimmed[..3].parse::<u16>() {
-                code = c;
-            }
+        if let Some(c) = parse_reply_code(trimmed) {
+            code = c;
         }
         if !full.is_empty() {
             full.push('\n');
@@ -509,5 +515,16 @@ mod tests {
     fn header_encoding() {
         assert_eq!(encode_header_value("Hello"), "Hello");
         assert!(encode_header_value("测试主题").starts_with("=?UTF-8?B?"));
+    }
+
+    #[test]
+    fn reply_code_handles_non_ascii_prefix() {
+        assert_eq!(parse_reply_code("250 OK"), Some(250));
+        assert_eq!(parse_reply_code("220-mx.example.com"), Some(220));
+        // 服务端若直接返回中文错误，第 3 个字节可能不是字符边界，不能 panic
+        assert_eq!(parse_reply_code("认证失败"), None);
+        assert_eq!(parse_reply_code("a认证"), None);
+        assert_eq!(parse_reply_code("5"), None);
+        assert_eq!(parse_reply_code(""), None);
     }
 }

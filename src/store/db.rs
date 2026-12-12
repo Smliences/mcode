@@ -52,7 +52,7 @@ impl CacheDb {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let conn = Connection::open(path).with_context(|| format!("打开 SQLite {}", path.display()))?;
+        let mut conn = Connection::open(path).with_context(|| format!("打开 SQLite {}", path.display()))?;
         crate::config::chmod600(path);
         conn.execute_batch(
             r#"
@@ -106,7 +106,9 @@ impl CacheDb {
                 INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
                 VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
             END;
-            CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE ON mails BEGIN
+            -- 只对真正参与 FTS 索引的列建触发器，标已读/标星不再重新分词整封正文。
+            -- 旧库里已存在的同名触发器由下方 migrate_mails_au_if_needed 一次性迁移。
+            CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
                 INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
                 VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
                 INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
@@ -150,6 +152,9 @@ impl CacheDb {
         let _ = conn.execute("ALTER TABLE mails ADD COLUMN in_reply_to TEXT", []);
         let _ = conn.execute("ALTER TABLE mails ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE mails ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0", []);
+        // 旧版 mails_au 是「任意 UPDATE 都重建 FTS」，仅在需要时一次性迁移，
+        // 避免每次启动都做 DDL 写库（多进程并发打开时还会互相锁）
+        migrate_mails_au_if_needed(&mut conn)?;
         Ok(CacheDb { path: path.to_path_buf(), conn: Mutex::new(conn) })
     }
 
@@ -235,10 +240,8 @@ impl CacheDb {
                  ORDER BY date_ts DESC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![account, fraw, limit as i64], row_to_mail_light)?;
-            for r in rows {
-                if let Ok(m) = r {
-                    out.push(m);
-                }
+            for m in rows.flatten() {
+                out.push(m);
             }
         } else {
             let mut stmt = conn.prepare(
@@ -250,10 +253,8 @@ impl CacheDb {
                  ORDER BY date_ts DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![account, limit as i64], row_to_mail_light)?;
-            for r in rows {
-                if let Ok(m) = r {
-                    out.push(m);
-                }
+            for m in rows.flatten() {
+                out.push(m);
             }
         }
         Ok(out)
@@ -360,32 +361,88 @@ impl CacheDb {
         Ok(())
     }
 
-    /// 更新缓存中单封或多封邮件的已读/标星标志
+    /// 更新缓存中单封邮件的已读/标星标志（单元素委托给批量实现，避免两份 SQL 分叉）
     pub fn update_flags(&self, account: &str, folder_raw: &str, uid: u32, unread: Option<bool>, flagged: Option<bool>) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(u) = unread {
-            conn.execute(
-                "UPDATE mails SET unread = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
-                params![u as i32, account, folder_raw, uid],
-            )?;
+        self.update_flags_batch(account, folder_raw, &[uid], unread, flagged)
+    }
+
+    /// 批量更新同一文件夹内多封邮件的已读/标星标志（单事务，避免逐封 fsync）
+    pub fn update_flags_batch(&self, account: &str, folder_raw: &str, uids: &[u32], unread: Option<bool>, flagged: Option<bool>) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
         }
-        if let Some(f) = flagged {
-            conn.execute(
-                "UPDATE mails SET flagged = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
-                params![f as i32, account, folder_raw, uid],
-            )?;
+        // 两个标志同时给时合成一条 UPDATE：既少一次语句，也少一次触发器/索引开销
+        let sql = match (unread, flagged) {
+            (Some(_), Some(_)) => {
+                "UPDATE mails SET unread = ?1, flagged = ?2 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND (unread != ?1 OR flagged != ?2)"
+            }
+            (Some(_), None) => {
+                "UPDATE mails SET unread = ?1 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND unread != ?1"
+            }
+            (None, Some(_)) => {
+                "UPDATE mails SET flagged = ?2 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND flagged != ?2"
+            }
+            (None, None) => return Ok(()),
+        };
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(sql)?;
+            for uid in uids {
+                // 未提供的标志以 0 占位，SQL 里不会引用对应参数
+                stmt.execute(params![unread.unwrap_or(false) as i32, flagged.unwrap_or(false) as i32, account, folder_raw, uid])?;
+            }
         }
+        tx.commit()?;
         Ok(())
     }
 
-    /// 从缓存移除已删除/已移走的邮件
-    pub fn delete_cached_mail(&self, account: &str, folder_raw: &str, uid: u32) -> Result<()> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        conn.execute(
-            "DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
-            params![account, folder_raw, uid],
-        )?;
+    /// 批量删除/移走同一文件夹内多封邮件（单事务）
+    pub fn delete_mails_batch(&self, account: &str, folder_raw: &str, uids: &[u32]) -> Result<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
+            )?;
+            for uid in uids {
+                stmt.execute(params![account, folder_raw, uid])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// 应用增量同步顺带观测到的标志变化（可跨文件夹，单事务）
+    pub fn apply_flag_updates(&self, account: &str, updates: &[(String, u32, bool, bool)]) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        {
+            // 只有标志真正变化才更新，否则每封邮件都会触发 mails_au 重建 FTS 索引
+            let mut stmt = tx.prepare_cached(
+                "UPDATE mails SET unread = ?1, flagged = ?2 \
+                 WHERE account = ?3 AND folder_raw = ?4 AND uid = ?5 AND (unread != ?1 OR flagged != ?2)",
+            )?;
+            for (folder_raw, uid, unread, flagged) in updates {
+                stmt.execute(params![*unread as i32, *flagged as i32, account, folder_raw, uid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 从缓存移除已删除/已移走的单封邮件（单元素委托给批量实现）
+    pub fn delete_cached_mail(&self, account: &str, folder_raw: &str, uid: u32) -> Result<()> {
+        self.delete_mails_batch(account, folder_raw, &[uid])
     }
 
     /// 缓存文件夹列表
@@ -655,6 +712,50 @@ fn sanitize_fts5(input: &str) -> String {
         .join(" ")
 }
 
+/// 判断现有 mails_au 触发器是否需要迁移为「仅索引列变更才重建」的新版本。
+/// 新库在建表批次里已用 CREATE TRIGGER IF NOT EXISTS 建好，因此查不到时无需迁移。
+fn mails_au_needs_migration(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'mails_au'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match sql {
+        None => false,
+        Some(def) => !def.to_ascii_uppercase().contains("AFTER UPDATE OF"),
+    })
+}
+
+/// 把旧版 mails_au（AFTER UPDATE，任意列变更都重建 FTS）迁移到新定义。
+///
+/// 平时只是一次只读查询，不申请写锁；只有确实需要迁移时，
+/// 才用 BEGIN IMMEDIATE 拿写锁并在事务内二次确认，避免多进程并发打开
+/// 时交错执行 DDL 而报 `trigger mails_au already exists`。
+fn migrate_mails_au_if_needed(conn: &mut Connection) -> Result<()> {
+    if !mails_au_needs_migration(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // 拿到写锁后重新检查：可能已被另一个进程迁移完成
+    if mails_au_needs_migration(&tx)? {
+        tx.execute_batch(
+            r#"
+            DROP TRIGGER IF EXISTS mails_au;
+            CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
+                INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+                INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+            END;
+            "#,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +803,259 @@ mod tests {
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_file(p.with_extension("db-wal"));
         let _ = std::fs::remove_file(p.with_extension("db-shm"));
+    }
+
+    /// 独立临时库：每个测试用不同文件名，避免并行执行时互相踩库
+    fn temp_db(tag: &str) -> (CacheDb, std::path::PathBuf) {
+        let p = std::env::temp_dir().join(format!("mcode-db-{}-{}.db", std::process::id(), tag));
+        let _ = std::fs::remove_file(&p);
+        let db = CacheDb::open(&p).unwrap();
+        (db, p)
+    }
+
+    fn cleanup(p: &std::path::Path) {
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(p.with_extension("db-wal"));
+        let _ = std::fs::remove_file(p.with_extension("db-shm"));
+    }
+
+    fn mk_mail(account: &str, kind: FolderKind, folder: &str, uid: u32, subject: &str, ts: i64) -> Mail {
+        let raw = format!("From: a@x.com\r\nTo: u@x.com\r\nSubject: {subject}\r\n\r\nbody {uid}");
+        let date = chrono::Local.timestamp_opt(1_700_000_000 + ts, 0).single();
+        parse_raw(account, kind, folder, uid, 7, true, false, date, raw.as_bytes())
+    }
+
+    /// 删除必须精确命中 (account, folder_raw, uid) 三元组，不能误伤同账号其他文件夹或其他账号
+    #[test]
+    fn delete_cached_mail_only_touches_target_row() {
+        let (db, p) = temp_db("delete-scope");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "inbox-1", 1),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "inbox-2", 2),
+            mk_mail("qq", FolderKind::Sent, "Sent", 1, "sent-1", 3),
+            mk_mail("g-95", FolderKind::Inbox, "INBOX", 1, "other-account", 4),
+        ])
+        .unwrap();
+
+        db.delete_cached_mail("qq", "INBOX", 1).unwrap();
+
+        let qq_inbox = db.load_mails("qq", Some("INBOX"), 100).unwrap();
+        assert_eq!(qq_inbox.len(), 1, "INBOX 应只剩 uid=2");
+        assert_eq!(qq_inbox[0].uid, 2);
+        let qq_sent = db.load_mails("qq", Some("Sent"), 100).unwrap();
+        assert_eq!(qq_sent.len(), 1, "Sent 文件夹不应被波及");
+        assert_eq!(qq_sent[0].uid, 1);
+        let other = db.load_mails("g-95", Some("INBOX"), 100).unwrap();
+        assert_eq!(other.len(), 1, "其他账号不应被波及");
+        let qq_all = db.load_mails("qq", None, 100).unwrap();
+        assert!(qq_all.iter().all(|m| !(m.folder_raw == "INBOX" && m.uid == 1)), "已删除的 uid 不应残留");
+        cleanup(&p);
+    }
+
+    /// 更新标志同样按三元组隔离；unread / flagged 互不覆盖
+    #[test]
+    fn update_flags_isolated_by_account_and_folder() {
+        let (db, p) = temp_db("flags-scope");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "target", 1),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "same-folder", 2),
+            mk_mail("qq", FolderKind::Sent, "Sent", 1, "other-folder", 3),
+        ])
+        .unwrap();
+        db.update_flags("qq", "INBOX", 1, None, Some(true)).unwrap();
+
+        db.update_flags("qq", "INBOX", 1, Some(false), None).unwrap();
+        let inbox = db.load_mails("qq", Some("INBOX"), 100).unwrap();
+        let target = inbox.iter().find(|m| m.uid == 1).unwrap();
+        let sibling = inbox.iter().find(|m| m.uid == 2).unwrap();
+        assert!(!target.unread, "目标行应标为已读");
+        assert!(target.flagged, "只改 unread 时 flagged 应保持原值");
+        assert!(sibling.unread, "同文件夹其他行不应变化");
+
+        let sent = db.load_mails("qq", Some("Sent"), 100).unwrap();
+        assert!(sent[0].unread && !sent[0].flagged, "其他文件夹不应被波及");
+        cleanup(&p);
+    }
+
+    /// 缓存加载按时间倒序并遵守 limit
+    #[test]
+    fn load_mails_orders_newest_first_and_respects_limit() {
+        let (db, p) = temp_db("order-limit");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "oldest", 0),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "newest", 200),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 3, "middle", 100),
+        ])
+        .unwrap();
+
+        let top2 = db.load_mails("qq", Some("INBOX"), 2).unwrap();
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].subject, "newest");
+        assert_eq!(top2[1].subject, "middle");
+        cleanup(&p);
+    }
+
+    /// 批量标标志/删除结果需与逐封调用完全一致，且不波及其他文件夹
+    #[test]
+    fn batch_flags_and_delete_match_single_row_semantics() {
+        let (db, p) = temp_db("batch-ops");
+        let mut mails: Vec<Mail> = (1..=200)
+            .map(|uid| mk_mail("qq", FolderKind::Inbox, "INBOX", uid, &format!("m{uid}"), uid as i64))
+            .collect();
+        mails.push(mk_mail("qq", FolderKind::Sent, "Sent", 1, "sent", 500));
+        db.upsert_mails(&mails).unwrap();
+
+        let uids: Vec<u32> = (1..=200).collect();
+        db.update_flags_batch("qq", "INBOX", &uids, Some(false), Some(true)).unwrap();
+        let inbox = db.load_mails("qq", Some("INBOX"), 500).unwrap();
+        assert_eq!(inbox.len(), 200);
+        assert!(inbox.iter().all(|m| !m.unread && m.flagged), "200 行应全部标已读并标星");
+        let sent = db.load_mails("qq", Some("Sent"), 10).unwrap();
+        assert!(sent[0].unread && !sent[0].flagged, "其他文件夹不应被波及");
+
+        db.delete_mails_batch("qq", "INBOX", &uids).unwrap();
+        assert!(db.load_mails("qq", Some("INBOX"), 500).unwrap().is_empty());
+        assert_eq!(db.load_mails("qq", Some("Sent"), 10).unwrap().len(), 1);
+
+        // 空列表应为无操作而不是报错
+        db.delete_mails_batch("qq", "INBOX", &[]).unwrap();
+        db.update_flags_batch("qq", "INBOX", &[], Some(true), None).unwrap();
+        cleanup(&p);
+    }
+
+    /// 增量同步观测到的标志变更可跨文件夹一次事务写入
+    #[test]
+    fn apply_flag_updates_crosses_folders() {
+        let (db, p) = temp_db("flag-updates");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "a", 1),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "b", 2),
+            mk_mail("qq", FolderKind::Sent, "Sent", 1, "c", 3),
+        ])
+        .unwrap();
+
+        db.apply_flag_updates(
+            "qq",
+            &[
+                ("INBOX".to_string(), 1, false, true),
+                ("Sent".to_string(), 1, false, false),
+            ],
+        )
+        .unwrap();
+
+        let inbox = db.load_mails("qq", Some("INBOX"), 50).unwrap();
+        let first = inbox.iter().find(|m| m.uid == 1).unwrap();
+        let second = inbox.iter().find(|m| m.uid == 2).unwrap();
+        assert!(!first.unread && first.flagged);
+        assert!(second.unread && !second.flagged, "未列出的行不应变化");
+        let sent = db.load_mails("qq", Some("Sent"), 10).unwrap();
+        assert!(!sent[0].unread && !sent[0].flagged, "跨文件夹的更新应生效");
+        cleanup(&p);
+    }
+
+    fn trigger_sql(db: &CacheDb) -> Option<String> {
+        db.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'mails_au'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn schema_version(path: &std::path::Path) -> i64 {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row("PRAGMA schema_version", [], |row| row.get(0)).unwrap()
+    }
+
+    /// 旧版 mails_au（不带 OF 列）在再次 open 时自动迁移到新定义
+    #[test]
+    fn migrates_legacy_mails_au_trigger_on_open() {
+        let (db, p) = temp_db("au-migrate");
+        // 还原成旧版触发器：任意 UPDATE 都会重建 FTS
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                r#"
+                DROP TRIGGER mails_au;
+                CREATE TRIGGER mails_au AFTER UPDATE ON mails BEGIN
+                    INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                    VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+                    INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                    VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+                END;
+                "#,
+            )
+            .unwrap();
+        assert!(!trigger_sql(&db).unwrap().to_ascii_uppercase().contains("AFTER UPDATE OF"));
+        drop(db);
+
+        let reopened = CacheDb::open(&p).unwrap();
+        let def = trigger_sql(&reopened).expect("触发器应存在");
+        assert!(
+            def.to_ascii_uppercase().contains("AFTER UPDATE OF"),
+            "旧触发器应在 open 时被迁移：{def}"
+        );
+        // 迁移后标已读不应重建 FTS：搜索仍能命中原始正文
+        let m = mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "code 482913", 1);
+        reopened.upsert_mails(&[m]).unwrap();
+        reopened.update_flags("qq", "INBOX", 1, Some(false), None).unwrap();
+        let hits = reopened.search_fts(&["qq".to_string()], "482913", 10).unwrap();
+        assert_eq!(hits.len(), 1, "标志更新不应破坏 FTS 索引");
+        drop(reopened);
+        cleanup(&p);
+    }
+
+    /// 新库重复打开不做 DDL：schema_version 不再增长
+    #[test]
+    fn reopen_does_not_bump_schema_version() {
+        let (db, p) = temp_db("schema-version");
+        drop(db);
+        let v1 = schema_version(&p);
+
+        for _ in 0..3 {
+            let db = CacheDb::open(&p).unwrap();
+            drop(db);
+        }
+        let v2 = schema_version(&p);
+        assert_eq!(v1, v2, "重复打开不应修改 schema（{v1} -> {v2}）");
+        cleanup(&p);
+    }
+
+    /// 多线程并发打开同一个库不应因触发器重建而报错
+    #[test]
+    fn concurrent_open_after_legacy_trigger_is_safe() {
+        let (db, p) = temp_db("au-concurrent");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                r#"
+                DROP TRIGGER mails_au;
+                CREATE TRIGGER mails_au AFTER UPDATE ON mails BEGIN
+                    INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                    VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+                    INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                    VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+                END;
+                "#,
+            )
+            .unwrap();
+        drop(db);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || CacheDb::open(&p).map(|_| ()))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().expect("并发 open 不应失败");
+        }
+        cleanup(&p);
     }
 }

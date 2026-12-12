@@ -28,6 +28,7 @@ pub enum IdleStatus {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // 事件在 mpsc 中按值传递，装箱反而多一次堆分配
 pub enum EngineEvent {
     SyncStarted(String),
     MailsArrived {
@@ -192,47 +193,75 @@ impl Engine {
     async fn persist_fetch_async(
         &self,
         account_id: &str,
-        mut mails: Vec<Mail>,
+        mails: Vec<Mail>,
         cursors: HashMap<String, FolderCursor>,
         folders: Vec<FolderInfo>,
         flag_updates: Vec<(String, u32, bool, bool)>,
     ) -> Vec<Mail> {
         let Some(db) = self.cache.clone() else { return mails };
         let acct = account_id.to_string();
-        let to_store = mails.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        // 落盘结果决定两件后续动作是否安全：
+        // 1) 是否推进同步游标（写失败还推进会导致这批邮件以后被永久跳过）
+        // 2) 是否可以从内存里剥离 raw_html / raw_headers（否则按 o / s 回读会拿到空内容）
+        //
+        // 这里直接把 mails 移进 blocking 任务、写完后原样交回，避免为了写库
+        // 再 clone 一份完整正文（单封 body + raw_html 可达上百 KB）。
+        let handle = tokio::task::spawn_blocking(move || {
+            let mut mails = mails;
+            let mut stored_ok = true;
             if !folders.is_empty() {
-                let _ = db.save_folders(&acct, &folders);
+                if let Err(e) = db.save_folders(&acct, &folders) {
+                    tracing::warn!(account = %acct, err = %e, "缓存文件夹列表失败");
+                }
             }
-            if !to_store.is_empty() {
-                let _ = db.upsert_mails(&to_store);
+            if !mails.is_empty() {
+                if let Err(e) = db.upsert_mails(&mails) {
+                    tracing::warn!(account = %acct, count = mails.len(), err = %e, "写入邮件缓存失败");
+                    stored_ok = false;
+                }
             }
-            for (f, c) in &cursors {
-                let _ = db.save_sync_state(
-                    &acct,
-                    f,
-                    &SyncStateRow {
-                        uidvalidity: c.uidvalidity,
-                        min_seq: c.min_seq,
-                        max_uid: c.max_uid,
-                        exists_count: c.exists,
-                    },
-                );
+            if stored_ok {
+                for (f, c) in &cursors {
+                    if let Err(e) = db.save_sync_state(
+                        &acct,
+                        f,
+                        &SyncStateRow {
+                            uidvalidity: c.uidvalidity,
+                            min_seq: c.min_seq,
+                            max_uid: c.max_uid,
+                            exists_count: c.exists,
+                        },
+                    ) {
+                        tracing::warn!(account = %acct, folder = %f, err = %e, "写入同步游标失败");
+                    }
+                }
             }
-            for (f, uid, unread, flagged) in &flag_updates {
-                let _ = db.update_flags(&acct, f, *uid, Some(*unread), Some(*flagged));
+            if !flag_updates.is_empty() {
+                if let Err(e) = db.apply_flag_updates(&acct, &flag_updates) {
+                    tracing::warn!(account = %acct, err = %e, "写入标志变更失败");
+                }
             }
-        })
-        .await;
-        // 既然已经落盘 SQLite，从常驻内存中剥离大体积 raw_html / raw_headers（按 o / s 时 0.05ms 按需读取）
-        for m in &mut mails {
-            m.raw_html = None;
-            m.raw_headers.clear();
-            m.raw_headers.shrink_to_fit();
-            m.emphasis.clear();
-            m.emphasis.shrink_to_fit();
+            if stored_ok {
+                // 已确认落盘，才从常驻内存剥离大体积字段（按 o / s 时 0.05ms 按需读取）
+                for m in &mut mails {
+                    m.raw_html = None;
+                    m.raw_headers.clear();
+                    m.raw_headers.shrink_to_fit();
+                    m.emphasis.clear();
+                    m.emphasis.shrink_to_fit();
+                }
+            }
+            mails
+        });
+        match handle.await {
+            Ok(mails) => mails,
+            Err(e) => {
+                // release 使用 panic = "abort"，正常不会走到这里；
+                // 仅在任务被取消 / 运行时关闭时发生，此时同步流程本身也在退出。
+                tracing::warn!(account = %account_id, err = %e, "缓存落盘任务异常中止");
+                Vec::new()
+            }
         }
-        mails
     }
 
     fn spawn_persist_bg(
@@ -246,13 +275,23 @@ impl Engine {
         let Some(db) = self.cache.clone() else { return };
         tokio::task::spawn_blocking(move || {
             if !folders.is_empty() {
-                let _ = db.save_folders(&account_id, &folders);
+                if let Err(e) = db.save_folders(&account_id, &folders) {
+                    tracing::warn!(account = %account_id, err = %e, "缓存文件夹列表失败");
+                }
             }
+            let mut stored_ok = true;
             if !mails.is_empty() {
-                let _ = db.upsert_mails(&mails);
+                if let Err(e) = db.upsert_mails(&mails) {
+                    tracing::warn!(account = %account_id, count = mails.len(), err = %e, "写入邮件缓存失败");
+                    stored_ok = false;
+                }
+            }
+            // 写库失败时不推进游标，否则这批邮件在后续增量同步里会被跳过
+            if !stored_ok {
+                return;
             }
             for (f, c) in &cursors {
-                let _ = db.save_sync_state(
+                if let Err(e) = db.save_sync_state(
                     &account_id,
                     f,
                     &SyncStateRow {
@@ -261,10 +300,14 @@ impl Engine {
                         max_uid: c.max_uid,
                         exists_count: c.exists,
                     },
-                );
+                ) {
+                    tracing::warn!(account = %account_id, folder = %f, err = %e, "写入同步游标失败");
+                }
             }
-            for (f, uid, unread, flagged) in &flag_updates {
-                let _ = db.update_flags(&account_id, f, *uid, Some(*unread), Some(*flagged));
+            if !flag_updates.is_empty() {
+                if let Err(e) = db.apply_flag_updates(&account_id, &flag_updates) {
+                    tracing::warn!(account = %account_id, err = %e, "写入标志变更失败");
+                }
             }
         });
     }
@@ -578,8 +621,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.update_flags(&aid, &f, u, Some(!seen), None);
+                            if let Err(e) = db.update_flags_batch(&aid, &f, &us, Some(!seen), None) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量更新已读标志失败");
                             }
                         })
                         .await;
@@ -620,8 +663,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.update_flags(&aid, &f, u, None, Some(flagged));
+                            if let Err(e) = db.update_flags_batch(&aid, &f, &us, None, Some(flagged)) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量更新标星失败");
                             }
                         })
                         .await;
@@ -666,8 +709,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.delete_cached_mail(&aid, &f, u);
+                            if let Err(e) = db.delete_mails_batch(&aid, &f, &us) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量删除缓存失败");
                             }
                         })
                         .await;
@@ -685,6 +728,7 @@ impl Engine {
     }
 
     /// 后台写操作：批量移动邮件（移回收件箱 / 归档）
+    #[allow(clippy::too_many_arguments)] // 账号/文件夹/UID 集合/目标/人类可读标签本就是一组
     pub fn op_move_async(
         self: &Arc<Self>,
         acct: Account,
@@ -711,8 +755,8 @@ impl Engine {
                         let f = folder.clone();
                         let us = uids.clone();
                         let _ = tokio::task::spawn_blocking(move || {
-                            for u in us {
-                                let _ = db.delete_cached_mail(&aid, &f, u);
+                            if let Err(e) = db.delete_mails_batch(&aid, &f, &us) {
+                                tracing::warn!(account = %aid, folder = %f, err = %e, "批量清理已移动缓存失败");
                             }
                         })
                         .await;
@@ -753,7 +797,9 @@ impl Engine {
                     let mut ui_mail = mail.clone();
                     if let Some(db) = engine.cache.clone() {
                         let _ = tokio::task::spawn_blocking(move || {
-                            let _ = db.upsert_mails(std::slice::from_ref(&mail));
+                            if let Err(e) = db.upsert_mails(std::slice::from_ref(&mail)) {
+                                tracing::warn!(err = %e, "写入完整正文缓存失败");
+                            }
                         })
                         .await;
                         ui_mail.raw_html = None;
@@ -968,7 +1014,7 @@ impl Engine {
                 _ => {}
             }
         }
-        summary.mails.sort_by(|a, b| b.date.cmp(&a.date));
+        summary.mails.sort_by_key(|a| std::cmp::Reverse(a.date));
         summary
     }
 

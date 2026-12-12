@@ -45,7 +45,9 @@ pub async fn run(
         h.abort();
     }
     if let Some(db) = app.engine.cache() {
-        let _ = db.prune(app.cfg.cache_max_per_account, app.cfg.cache_days);
+        if let Err(e) = db.prune(app.cfg.cache_max_per_account, app.cfg.cache_days) {
+            tracing::warn!(err = %e, "清理过期缓存失败");
+        }
     }
 
     if mouse_enabled {
@@ -97,6 +99,10 @@ async fn event_loop(
 
     loop {
         if let Some((acct_idx, draft, draft_id)) = app.pending_editor.take() {
+            if acct_idx >= app.accounts.len() {
+                app.set_toast("账号已不存在，已取消编辑");
+                continue;
+            }
             // 释放异步终端流，把 TTY 完整交还给外部 $EDITOR
             drop(term_stream);
             if mouse_enabled {
@@ -178,17 +184,20 @@ async fn event_loop(
                     app.spinner_frame = app.spinner_frame.wrapping_add(1);
                     need_draw = true;
                 }
-                if app.watching && app.watch_last_poll.elapsed() >= Duration::from_secs(app.cfg.poll_secs.max(1)) {
-                    if app.summary_counts().2 == 0 {
-                        app.trigger_watch_poll();
-                        need_draw = true;
-                    }
+                if app.watching
+                    && app.watch_last_poll.elapsed() >= Duration::from_secs(app.cfg.poll_secs.max(1))
+                    && app.summary_counts().2 == 0
+                {
+                    app.trigger_watch_poll();
+                    need_draw = true;
                 }
-                if !app.watching && app.cfg.refresh_secs > 0 && app.last_auto_refresh.elapsed() >= Duration::from_secs(app.cfg.refresh_secs) {
-                    if app.summary_counts().2 == 0 {
-                        app.trigger_auto_refresh();
-                        need_draw = true;
-                    }
+                if !app.watching
+                    && app.cfg.refresh_secs > 0
+                    && app.last_auto_refresh.elapsed() >= Duration::from_secs(app.cfg.refresh_secs)
+                    && app.summary_counts().2 == 0
+                {
+                    app.trigger_auto_refresh();
+                    need_draw = true;
                 }
             }
         }

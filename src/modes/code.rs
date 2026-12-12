@@ -19,6 +19,7 @@ pub enum PickKind {
     Link { open: bool },
 }
 
+#[allow(clippy::too_many_arguments)] // CLI 入口，参数直接对应命令行开关
 pub async fn run_pick(
     kind: PickKind,
     cfg: &Config,

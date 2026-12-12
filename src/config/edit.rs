@@ -95,7 +95,7 @@ pub fn remove_account(doc: &mut DocumentMut, id: &str) -> Result<()> {
 pub fn set_enabled(doc: &mut DocumentMut, id: &str, enabled: bool) -> Result<()> {
     let arr = accounts_mut(doc)?;
     let i = find_index(arr, id).ok_or_else(|| anyhow!("没有账号 {id}"))?;
-    let t = arr.get_mut(i).unwrap();
+    let t = arr.get_mut(i).ok_or_else(|| anyhow!("账号索引越界：{i}"))?;
     if enabled {
         t.remove("enabled");
     } else {

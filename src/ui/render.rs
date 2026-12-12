@@ -706,7 +706,7 @@ fn draw_help(f: &mut Frame, theme: ThemeMode, p: &Palette, area: Rect) {
 
 fn draw_confirm_send(f: &mut Frame, app: &App, p: &Palette, area: Rect) {
     let Some(cs) = &app.confirm_send else { return };
-    let acct = &app.accounts[cs.account_idx];
+    let Some(acct) = app.accounts.get(cs.account_idx) else { return };
     let w = 76u16.min(area.width.saturating_sub(4));
     let h = 22u16.min(area.height.saturating_sub(2));
     let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);

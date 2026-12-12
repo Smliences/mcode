@@ -76,10 +76,8 @@ impl App {
                     }
                 }
                 if let Some(r) = areas.preview {
-                    if in_rect(r, col, row) {
-                        if self.selected_mail().is_some() {
-                            self.focus = Focus::Preview;
-                        }
+                    if in_rect(r, col, row) && self.selected_mail().is_some() {
+                        self.focus = Focus::Preview;
                     }
                 }
             }
@@ -384,7 +382,9 @@ impl App {
             KeyCode::Char('d') => {
                 let d = drafts.remove(*idx);
                 if let Some(db) = self.engine.cache() {
-                    let _ = db.delete_draft(d.id);
+                    if let Err(e) = db.delete_draft(d.id) {
+                        tracing::warn!(err = %e, "删除草稿失败");
+                    }
                 }
                 if drafts.is_empty() {
                     self.drafts_picker = None;
@@ -438,7 +438,10 @@ impl App {
             }
             KeyCode::Char('p') => {
                 if let Some(cs) = self.confirm_send.take() {
-                    let acct = &self.accounts[cs.account_idx];
+                    let Some(acct) = self.accounts.get(cs.account_idx) else {
+                        self.set_toast("账号已不存在，无法暂存草稿");
+                        return;
+                    };
                     if let Some(db) = self.engine.cache() {
                         match db.save_draft(cs.draft_id, &acct.id, &cs.mail) {
                             Ok(_) => self.set_toast("已暂存到本地草稿箱（按 D 随时续写）"),
@@ -456,10 +459,15 @@ impl App {
                         self.confirm_send = Some(cs);
                         return;
                     }
+                    let Some(acct) = self.accounts.get(cs.account_idx).cloned() else {
+                        self.set_toast("账号已不存在，无法发送");
+                        return;
+                    };
                     if let (Some(did), Some(db)) = (cs.draft_id, self.engine.cache()) {
-                        let _ = db.delete_draft(did);
+                        if let Err(e) = db.delete_draft(did) {
+                            tracing::warn!(err = %e, "删除草稿失败");
+                        }
                     }
-                    let acct = self.accounts[cs.account_idx].clone();
                     let sent_folder = self.sent_folder_for(&acct.id);
                     self.sending_pending += 1;
                     self.set_toast(format!("正在通过 {} 发送...", acct.id));
