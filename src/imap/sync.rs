@@ -9,6 +9,7 @@ use chrono::Local;
 use futures::TryStreamExt;
 
 use super::conn::{connect, ImapSession, SessionPool};
+use super::ops::RawMailFetch;
 use crate::account::Account;
 use crate::mail::{decode_imap_utf7, parse::parse_raw, FolderInfo, FolderKind, Mail};
 use crate::store::SyncStateRow;
@@ -150,7 +151,7 @@ pub async fn fetch_account(acct: &Account, password: &str, opts: &FetchOptions) 
     }
 
     let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
-    mails.sort_by(|a, b| b.date.cmp(&a.date));
+    mails.sort_by_key(|a| std::cmp::Reverse(a.date));
     Ok(FetchOutput { mails, max_uids, cursors, folders, flag_updates, folders_checked })
 }
 
@@ -195,7 +196,7 @@ pub async fn fetch_single_folder_pooled(
             } else {
                 let _ = tokio::time::timeout(Duration::from_secs(2), session.logout()).await;
             }
-            mails.sort_by(|a, b| b.date.cmp(&a.date));
+            mails.sort_by_key(|a| std::cmp::Reverse(a.date));
             Ok((mails, cursor))
         }
         Err(e) => {
@@ -315,7 +316,7 @@ pub(crate) async fn fetch_folder(
         ));
     }
 
-    let mut raw_batch: Vec<(u32, bool, bool, Option<chrono::DateTime<Local>>, Vec<u8>)> = Vec::new();
+    let mut raw_batch: Vec<RawMailFetch> = Vec::new();
     let mut flag_updates = Vec::new();
     let mut max_uid = after_uid.unwrap_or(0);
     let min_seq;

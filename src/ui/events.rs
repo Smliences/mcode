@@ -59,7 +59,7 @@ impl App {
                             m.flagged = flagged;
                         }
                     }
-                    entry.sort_by(|a, b| b.date.cmp(&a.date));
+                    entry.sort_by_key(|a| std::cmp::Reverse(a.date));
                 } else {
                     *entry = mails;
                 }
@@ -82,7 +82,7 @@ impl App {
                         self.watching = false;
                     }
                 } else if !newly_arrived.is_empty() {
-                    newly_arrived.sort_by(|a, b| b.date.cmp(&a.date));
+                    newly_arrived.sort_by_key(|a| std::cmp::Reverse(a.date));
                     let latest = &newly_arrived[0];
                     let sender = latest.display_sender();
                     let subj_short: String = latest.subject.chars().take(32).collect();
@@ -170,7 +170,7 @@ impl App {
                         entry.push(m);
                     }
                 }
-                entry.sort_by(|a, b| b.date.cmp(&a.date));
+                entry.sort_by_key(|a| std::cmp::Reverse(a.date));
                 self.mark_visible_dirty();
                 if n > 0 {
                     self.set_toast(format!("服务端搜索：{account} 命中 {n} 封历史邮件"));

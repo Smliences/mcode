@@ -28,6 +28,7 @@ pub enum IdleStatus {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // 事件在 mpsc 中按值传递，装箱反而多一次堆分配
 pub enum EngineEvent {
     SyncStarted(String),
     MailsArrived {
@@ -689,6 +690,7 @@ impl Engine {
     }
 
     /// 后台写操作：批量移动邮件（移回收件箱 / 归档）
+    #[allow(clippy::too_many_arguments)] // 账号/文件夹/UID 集合/目标/人类可读标签本就是一组
     pub fn op_move_async(
         self: &Arc<Self>,
         acct: Account,
@@ -972,7 +974,7 @@ impl Engine {
                 _ => {}
             }
         }
-        summary.mails.sort_by(|a, b| b.date.cmp(&a.date));
+        summary.mails.sort_by_key(|a| std::cmp::Reverse(a.date));
         summary
     }
 

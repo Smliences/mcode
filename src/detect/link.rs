@@ -12,10 +12,8 @@ pub fn extract(mail: &Mail) -> Option<Scored<Link>> {
     let mut best: Option<Scored<Link>> = None;
     for link in &mail.links {
         let score = score_link(link, &mail.subject);
-        if score >= MIN_SCORE {
-            if best.as_ref().map(|b| score > b.score).unwrap_or(true) {
-                best = Some(Scored { value: link.clone(), score });
-            }
+        if score >= MIN_SCORE && best.as_ref().map(|b| score > b.score).unwrap_or(true) {
+            best = Some(Scored { value: link.clone(), score });
         }
     }
     best
@@ -77,7 +75,7 @@ mod tests {
 
     #[test]
     fn picks_verify_not_unsubscribe() {
-        let links = vec![
+        let links = [
             Link { text: "Unsubscribe".into(), url: "https://example.com/unsubscribe?id=123456789012345678901234567890".into() },
             Link { text: "Verify my email".into(), url: "https://example.com/verify?token=abcdef1234567890abcdef".into() },
             Link { text: "Home".into(), url: "https://example.com/".into() },

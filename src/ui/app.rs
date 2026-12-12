@@ -673,7 +673,7 @@ pub fn build_threaded_rows(flat: &[(String, usize)], mails_by_account: &HashMap<
             (latest_ts, members)
         })
         .collect();
-    threads.sort_by(|a, b| b.0.cmp(&a.0));
+    threads.sort_by_key(|t| std::cmp::Reverse(t.0));
 
     let mut out = Vec::with_capacity(n);
     for (_, members) in threads {
@@ -707,11 +707,7 @@ pub fn normalize_subject(s: &str) -> String {
             Some(&cur[3..])
         } else if let Some(r) = cur.strip_prefix("回复:").or_else(|| cur.strip_prefix("回复：")) {
             Some(r)
-        } else if let Some(r) = cur.strip_prefix("转发:").or_else(|| cur.strip_prefix("转发：")) {
-            Some(r)
-        } else {
-            None
-        };
+        } else { cur.strip_prefix("转发:").or_else(|| cur.strip_prefix("转发：")) };
         match stripped {
             Some(rest) => cur = rest.trim(),
             None => break,

@@ -136,6 +136,7 @@ impl Query {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // CLI 入口，参数直接对应命令行开关
 pub async fn run(
     cfg: &Config,
     accounts: &[Account],

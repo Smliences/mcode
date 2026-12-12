@@ -50,8 +50,8 @@ pub async fn run(
                 println!("  mcode account add           # 交互式添加账号");
             } else {
                 println!(
-                    "{:<12} {:<28} {:<10} {:<16} {:<8} {}",
-                    "ID", "邮箱", "服务商", "分组", "状态", "凭据"
+                    "{:<12} {:<28} {:<10} {:<16} {:<8} 凭据",
+                    "ID", "邮箱", "服务商", "分组", "状态"
                 );
                 println!("{}", "-".repeat(90));
                 for a in accounts {
@@ -81,7 +81,7 @@ pub async fn run(
             Ok(0)
         }
         AccountCmd::Providers => {
-            println!("{:<10} {:<28} {:<8} {:<8} {}", "预设名", "IMAP", "代理", "IMAP ID", "域名");
+            println!("{:<10} {:<28} {:<8} {:<8} 域名", "预设名", "IMAP", "代理", "IMAP ID");
             println!("{}", "-".repeat(88));
             for p in provider::PROVIDERS {
                 println!(

@@ -8,6 +8,7 @@ use regex::Regex;
 
 use super::model::{Address, AttachmentMeta, FolderKind, Link, Mail};
 
+#[allow(clippy::too_many_arguments)] // 低的解析入口，参数即 IMAP 侧已知的邮件元数据
 pub fn parse_raw(
     account: &str,
     folder: FolderKind,

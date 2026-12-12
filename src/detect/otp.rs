@@ -312,10 +312,12 @@ fn is_excluded(text: &str, c: &Candidate) -> bool {
     }
 
     // 连续 0 或相同数字超过 5 位如 000000（除非明确前缀）
-    if c.is_pure_digits && c.normalized.len() >= 6 && c.normalized.bytes().all(|b| b == c.normalized.as_bytes()[0]) {
-        if !has_strong_prefix(before) {
-            return true;
-        }
+    if c.is_pure_digits
+        && c.normalized.len() >= 6
+        && c.normalized.bytes().all(|b| b == c.normalized.as_bytes()[0])
+        && !has_strong_prefix(before)
+    {
+        return true;
     }
 
     // 常见 HTTP 状态码或非验证码词（如 UTF8 / BASE64 / SHA256 / COVID19）

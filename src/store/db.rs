@@ -235,10 +235,8 @@ impl CacheDb {
                  ORDER BY date_ts DESC LIMIT ?3",
             )?;
             let rows = stmt.query_map(params![account, fraw, limit as i64], row_to_mail_light)?;
-            for r in rows {
-                if let Ok(m) = r {
-                    out.push(m);
-                }
+            for m in rows.flatten() {
+                out.push(m);
             }
         } else {
             let mut stmt = conn.prepare(
@@ -250,10 +248,8 @@ impl CacheDb {
                  ORDER BY date_ts DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![account, limit as i64], row_to_mail_light)?;
-            for r in rows {
-                if let Ok(m) = r {
-                    out.push(m);
-                }
+            for m in rows.flatten() {
+                out.push(m);
             }
         }
         Ok(out)

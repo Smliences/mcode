@@ -257,8 +257,7 @@ fn parse_http_body(raw: &[u8]) -> Result<String> {
 
 fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(pos) = data.windows(2).position(|w| w == b"\r\n") else { break };
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
         let len_hex = std::str::from_utf8(&data[..pos])?.split(';').next().unwrap_or("").trim();
         let len = usize::from_str_radix(len_hex, 16).unwrap_or(0);
         data = &data[pos + 2..];

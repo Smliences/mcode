@@ -76,10 +76,8 @@ impl App {
                     }
                 }
                 if let Some(r) = areas.preview {
-                    if in_rect(r, col, row) {
-                        if self.selected_mail().is_some() {
-                            self.focus = Focus::Preview;
-                        }
+                    if in_rect(r, col, row) && self.selected_mail().is_some() {
+                        self.focus = Focus::Preview;
                     }
                 }
             }

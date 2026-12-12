@@ -127,7 +127,7 @@ fn decode_mutf7_chunk(b64: &str) -> Option<String> {
     if raw.len() % 2 != 0 {
         raw.pop();
     }
-    let u16s: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+    let u16s: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
     String::from_utf16(&u16s).ok()
 }
 
