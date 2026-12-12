@@ -35,7 +35,35 @@
   - **按需下载附件**：平时每封仅拉前 128 KB 防卡顿；按 `S` 或 `mcode attach` 按需拉取完整附件保存到 `~/Downloads`。
   - **本地瞬搜 + 服务端搜旧信**：`/` 即时搜本地与 FTS5 索引；`Ctrl-s` 发 IMAP `UID SEARCH` 搜几年前的服务器历史邮件。
   - **本地草稿箱防丢**：写信确认页按 `p` 暂存草稿，主界面按 `D` 随时续写或删除。
-- **凭据安全**：配置文件绝不存明文密码，仅写凭据引用：`env:VAR`（默认读 `~/api.env`）、`op://...`（1Password CLI）、`keychain:service/account`（macOS 钥匙串）、`cmd:...`。
+- **凭据安全**：配置文件绝不存明文密码，仅写凭据引用：`env:VAR`（默认读 `~/.config/mcode/.env`）、`keychain:service/account`（macOS 钥匙串）、`op://...`（1Password CLI）、`cmd:...`。
+
+---
+
+## 前置条件与环境准备（必看）
+
+### 1. 运行环境
+
+- **系统**：优先适配 **macOS**（剪贴板使用 `pbcopy`/`pbpaste`，系统通知使用 `osascript`，浏览器打开使用 `open`，钥匙串使用 `security`）；Linux 可编译运行核心 IMAP/SMTP/TUI 功能。
+- **编辑器**：写信/回复/转发与 `mcode config edit` 会调用环境变量 `$VISUAL` 或 `$EDITOR`（默认回退到 `vi`，建议在 shell 配置 `export EDITOR=hx` 或 `vim`）。
+- **网络与代理（按需）**：
+  - 默认直连（`[proxy] enabled = false`）。
+  - 如果你的网络无法直连 Gmail / Yahoo 等境外邮局，需要准备本地 SOCKS5 或 HTTP 代理，并在配置里打开 `[proxy] enabled = true`（或在命令行临时加 `--proxy`）；国内邮箱（QQ / 163 / 126 / 阿里等）即使开启全局代理也默认走**直连**。
+
+### 2. 开启邮箱 IMAP/SMTP 并获取「授权码 / 应用专用密码」
+
+> **重要**：绝大多数邮箱**不能使用网页登录密码**直连 IMAP/SMTP，必须先在邮箱网页端开启 IMAP/SMTP 服务并生成**授权码**或**应用专用密码**（同一串授权码同时用于收信 IMAP 和发信 SMTP）。
+
+| 邮箱服务商 | 开启步骤与凭据获取 | 备注 |
+|---|---|---|
+| **QQ / Foxmail** | 登录网页版 QQ 邮箱 → **设置** → **账户** → 下滑到「POP3/IMAP/SMTP/Exchange/CardDAV/CalDAV 服务」→ 开启 **IMAP/SMTP 服务** → 短信验证后获取 **16 位授权码** | 直连，支持 IDLE |
+| **网易 163 / 126 / yeah** | 登录网页版网易邮箱 → **设置** → **POP3/SMTP/IMAP** → 开启 **IMAP/SMTP 服务** → 按提示新增授权密码并保存 **授权码** | 直连；mcode 已自动发 IMAP ID，不会报 `Unsafe Login` |
+| **Gmail** | 1. 打开 [Google 账号安全性](https://myaccount.google.com/security)，**必须先开启「两步验证（2-Step Verification）」**<br>2. 在同一页面顶部搜索 **「应用专用密码」（App passwords）** → 新建应用名（如 `mcode`）→ 复制生成的 **16 位密码**（去空格或保留均可）<br>3. 在 Gmail 网页版设置 → 转发和 POP/IMAP 中确认已启用 IMAP | 国内网络需在配置开启 `[proxy] enabled = true` |
+| **腾讯企业邮** | 网页版设置 → 微信绑定/安全设置 → 开启安全登录后生成 **客户端专用密码** | 账号配置写 `provider = "exmail"` |
+| **Yahoo** | Yahoo 账号安全页 → **Generate app password** 生成应用专用密码 | 需代理时开启 `[proxy]` |
+| **新浪 / 搜狐 / 阿里 / 139** | 各自网页版邮箱设置 → 开启 IMAP/SMTP → 使用授权码或独立客户端密码 | 均内置预设，直连 |
+| **Proton Mail** | 需本机运行官方 [Proton Mail Bridge](https://proton.me/mail/bridge)，使用 Bridge 给出的本地密码 | 自动走 `127.0.0.1:1143/1025` STARTTLS |
+| **Outlook / Hotmail** | 微软已全面关闭普通密码与 App Password 登录 IMAP | 当前版本暂不支持（规划在 OAuth2 里程碑） |
+| **自建 / 其他企业邮** | 在 `[[account]]` 中手动指定 `host`、`port`、`smtp_host`、`smtp_port` | `proxy` 可单独设 `"none"` 或代理 URL |
 
 ---
 
@@ -64,43 +92,67 @@ cp target/release/mcode ~/.local/bin/mcode
 
 ---
 
-## 快速上手
+## 配置与快速上手
+
+### 1. 准备凭据（任选其一，禁止在 `config.toml` 写明文密码）
+
+- **方式 A：独立 `.env` 文件（默认，跨平台最省心）**
+  新建 `~/.config/mcode/.env` 并设为 `600` 权限，填入你刚申请的授权码/应用专用密码：
+  ```bash
+  mkdir -p ~/.config/mcode
+  cat > ~/.config/mcode/.env <<'EOF'
+  QQ_MAIL_AUTH_CODE=你的QQ16位授权码
+  NETEASE_163_MAIL_AUTH_CODE=你的163授权码
+  GMAIL_MAIN_APP_PASSWORD=你的Gmail16位应用专用密码
+  EOF
+  chmod 600 ~/.config/mcode/.env
+  ```
+- **方式 B：macOS 钥匙串**（交互式 `mcode account add` 选 1 即可自动写入 `keychain:mcode/<id>`）
+- **方式 C：1Password CLI**（写 `op://Private/条目名/字段名`，需本机已登录 `op`）
+- **方式 D：自定义命令**（写 `cmd:pass show mail/qq`，取标准输出）
+
+### 2. 添加账号并体检
 
 ```bash
-# 1. 添加邮箱（交互式向导：自动识别服务商 + 存钥匙串或 env + 现场测登录）
+# 交互式添加账号（自动识别服务商 + 选凭据来源 + 现场测登录 + 写入配置）
 mcode account add
 
-#   如果你本机已有 aerc 配置，也可一键导入全部账号：
+# 如果本机已有 aerc 配置，也可一键导入全部账号：
 mcode account import aerc
 
-# 2. 一键体检（检查配置、权限、代理端口与全部账号登录）
+# 一键体检（检查配置格式、文件权限、代理端口与全部账号登录）
 mcode doctor
 
-# 3. 启动 TUI
+# 启动 TUI
 mcode
 ```
 
-### 配置文件示例（`~/.config/mcode/config.toml`，权限 `600`）
+### 3. 配置文件参考（`~/.config/mcode/config.toml`，权限 `600`）
+
+首次运行会自动生成默认模板：
 
 ```toml
-env_file = "~/api.env"
-fetch_per_folder = 15
-fetch_junk = 5
-timeout_secs = 30
-code_max_age_mins = 15
-max_concurrency = 16
-per_host = 6
-refresh_secs = 60
-watch_timeout_secs = 300
-poll_secs = 3
-clipboard_clear_secs = 60
-notify = true
-allow_write = false          # TUI 内按 W 可临时开关
-cache = true                 # 本地 SQLite 缓存（~/.local/share/mcode/cache.db）
+env_file = "~/.config/mcode/.env"
+fetch_per_folder = 15        # 每个文件夹拉取最近 N 封
+fetch_junk = 5               # 垃圾箱拉取数量，0 表示不拉垃圾箱
+timeout_secs = 30            # 单个账号的连接/拉取超时
+code_max_age_mins = 15       # -c 取码时只认最近 N 分钟的邮件
+max_concurrency = 16         # 全局并发上限
+per_host = 6                 # 同一邮局服务器并发上限
+refresh_secs = 60            # TUI 自动增量刷新间隔，0 关闭
+watch_timeout_secs = 300     # -w 默认最长等待秒数
+poll_secs = 3                # -w 轮询间隔秒数
+clipboard_clear_secs = 60    # 复制验证码后自动清空剪贴板秒数，0 不清
+notify = true                # -w 拿到码时发 macOS 通知
+allow_write = false          # 默认只读；设为 true 或 TUI 按 W 开启写操作
+cache = true                 # SQLite 本地缓存（~/.local/share/mcode/cache.db）
+cache_max_per_account = 300
+cache_days = 60
 idle = true                  # 支持 IDLE 的邮箱启用实时推送
 
 [proxy]
-default = "socks5://127.0.0.1:7890"
+enabled = false                      # 是否启用代理（连 Gmail/Yahoo 需要代理时改为 true）
+default = "socks5://127.0.0.1:7890"  # 支持 socks5:// 和 http://
 
 [[account]]
 id = "qq"
@@ -111,19 +163,23 @@ groups = ["国内"]
 [[account]]
 id = "g-main"
 email = "alice@gmail.com"
-password = "keychain:mcode/g-main"
+password = "env:GMAIL_MAIN_APP_PASSWORD"
 groups = ["gmail"]
-# 可选覆盖：from_name / host / port / smtp_host / smtp_port / proxy ("none" | "socks5://..." | "http://...")
+# 可选字段：from_name / login / host / port / tls / smtp_host / smtp_port / smtp_tls / proxy ("none"|"on"|"socks5://...")
 ```
 
 ---
 
 ## CLI 命令速查
 
-### 看信与取码
+### 看信、取码与代理开关
 
 ```bash
 mcode                                 # 启动 TUI（全部已启用账号）
+mcode --proxy                         # 临时启用配置里的默认代理
+mcode --proxy socks5://127.0.0.1:7891 # 临时指定代理地址
+mcode --no-proxy                      # 临时禁用代理（全部账号强制直连）
+
 mcode -a g-95,qq                      # 选择指定账号（支持通配符 -a 'g-9*'）
 mcode -g gmail -x g-main              # 选择分组并排除某个账号
 mcode -c                              # 取最近 15 分钟最新验证码，复制并退出

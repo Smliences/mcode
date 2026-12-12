@@ -37,8 +37,8 @@ async fn run(cli: Cli) -> Result<i32> {
         return modes::doctor::run_config(c, &cfg_path);
     }
     if let Some(Cmd::Doctor) = cli.cmd {
-        let timeout = cli.timeout.unwrap_or(Duration::from_secs(15));
-        return modes::doctor::run_doctor(&cfg_path, timeout).await;
+        let timeout = cli.timeout.unwrap_or(Duration::from_secs(30));
+        return modes::doctor::run_doctor(&cfg_path, timeout, cli.proxy.as_deref(), cli.no_proxy).await;
     }
     if let Some(Cmd::Completions { shell }) = cli.cmd {
         print_completions(&shell)?;
@@ -53,7 +53,8 @@ async fn run(cli: Cli) -> Result<i32> {
         eprintln!("⚠ {w}");
     }
 
-    let cfg = config::load(&cfg_path)?;
+    let mut cfg = config::load(&cfg_path)?;
+    apply_proxy_cli(&mut cfg, cli.proxy.as_deref(), cli.no_proxy);
     if let Some(Cmd::Cache(cc)) = cli.cmd {
         return modes::cache::run_cache(cc, &cfg);
     }
@@ -117,6 +118,20 @@ async fn run(cli: Cli) -> Result<i32> {
     }
 
     ui::run(cfg, selected, engine, cli.filter, cli.num, conn_timeout).await
+}
+
+fn apply_proxy_cli(cfg: &mut config::Config, proxy: Option<&str>, no_proxy: bool) {
+    if no_proxy {
+        cfg.proxy.enabled = false;
+        for a in &mut cfg.accounts {
+            a.proxy = Some("none".into());
+        }
+    } else if let Some(p) = proxy {
+        cfg.proxy.enabled = true;
+        if p != "default" && !p.is_empty() {
+            cfg.proxy.default = p.to_string();
+        }
+    }
 }
 
 fn init_logging(verbose: bool) {

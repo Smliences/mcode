@@ -10,12 +10,12 @@ use serde::Deserialize;
 
 pub const DEFAULT_TEMPLATE: &str = r#"# mcode 配置文件
 # 账号密码不写明文，写凭据引用：
-#   env:VAR_NAME          从 env_file（默认 ~/api.env）或环境变量读取
+#   env:VAR_NAME          从 env_file（默认 ~/.config/mcode/.env）或环境变量读取
 #   op://Vault/Item/field 从 1Password CLI 读取
 #   keychain:service/acct 从 macOS 钥匙串读取
 #   cmd:任意命令          取命令的标准输出
 
-env_file = "~/api.env"
+env_file = "~/.config/mcode/.env"
 fetch_per_folder = 15        # 每个文件夹拉最近 N 封
 fetch_junk = 5               # 垃圾箱拉最近 N 封，0 表示不拉垃圾箱
 timeout_secs = 30            # 单个账号的连接/拉取超时
@@ -34,7 +34,8 @@ cache_days = 60              # 缓存自动清理超过 N 天的邮件
 idle = true                  # 支持 IDLE 的邮箱（Gmail/QQ）启用实时推送
 
 [proxy]
-default = "socks5://127.0.0.1:7890"
+enabled = false                      # 是否启用代理（国内直连 Gmail/Yahoo/Outlook 不通时改为 true）
+default = "socks5://127.0.0.1:7890"  # 支持 socks5:// 和 http://
 
 # [[account]]
 # id = "g-95"
@@ -71,7 +72,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            env_file: "~/api.env".into(),
+            env_file: "~/.config/mcode/.env".into(),
             fetch_per_folder: 15,
             fetch_junk: 5,
             timeout_secs: 30,
@@ -97,12 +98,13 @@ impl Default for Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ProxyCfg {
+    pub enabled: bool,
     pub default: String,
 }
 
 impl Default for ProxyCfg {
     fn default() -> Self {
-        ProxyCfg { default: "socks5://127.0.0.1:7890".into() }
+        ProxyCfg { enabled: false, default: "socks5://127.0.0.1:7890".into() }
     }
 }
 
