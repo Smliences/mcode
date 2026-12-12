@@ -146,3 +146,21 @@ cargo test -j 2
 
 - **位置**：`prob/feat-opencode-review.md`（提交 `5428b40`）
 - **说明**：合入公开仓库 `main` 分支前，确认是否删除 `prob/` 目录，避免过程性审核笔记进入主干。
+- **结论**：保留。用户明确要求把审核记录随分支入库，可作为这轮性能/健壮性改造的决策依据；若后续不希望主干携带过程文档，再单独删除即可。
+
+---
+
+## 第三轮收尾（原优化清单 ④、⑥）
+
+### 4. 落盘前整份 clone
+
+- **位置**：`src/engine.rs` `persist_fetch_async`
+- **处理**：不再 `let to_store = mails.clone()`。直接把 `Vec<Mail>` 移进 `spawn_blocking`，写库成功后原地剥离 `raw_html` / `raw_headers` / `emphasis` 并交回 UI，省掉每轮同步对全部邮件正文的一次完整复制。
+- **边界**：`JoinError` 只在任务被取消或运行时关闭时出现（release 为 `panic = "abort"`），此时记录 warn 并返回空列表。
+
+### 6. `unwrap` / `panic` 审计（非测试区）
+
+- 静态正则的 `Regex::new(..).unwrap()`、`captures_iter().get(0/1).unwrap()`：由常量正则保证，且被现有测试与 `tests/malformed_mail.rs` 的 fuzz 覆盖，保持原样。
+- `engine.rs` 的 `semaphore.acquire().await.expect(..)`：仅当信号量被 `close()` 时失败，当前无任何 `close()` 调用点，保持原样。
+- **可被外部输入触发的一处已修**：`smtp.rs` 原用 `trimmed[..3]` 解析响应码，服务端返回非 ASCII 文本时可能切在字符中间导致 panic → 改为 `get(..3)`，抽出 `parse_reply_code` 并补测试。
+- **防御性降级**：`config/edit.rs` 的下标 `unwrap` 改为显式错误；确认发送、暂存草稿、外部编辑器续写三处的账号下标越界改为 toast 提示而不是 panic。
