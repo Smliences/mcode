@@ -45,7 +45,9 @@ pub async fn run(
         h.abort();
     }
     if let Some(db) = app.engine.cache() {
-        let _ = db.prune(app.cfg.cache_max_per_account, app.cfg.cache_days);
+        if let Err(e) = db.prune(app.cfg.cache_max_per_account, app.cfg.cache_days) {
+            tracing::warn!(err = %e, "清理过期缓存失败");
+        }
     }
 
     if mouse_enabled {

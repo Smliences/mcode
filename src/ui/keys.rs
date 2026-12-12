@@ -382,7 +382,9 @@ impl App {
             KeyCode::Char('d') => {
                 let d = drafts.remove(*idx);
                 if let Some(db) = self.engine.cache() {
-                    let _ = db.delete_draft(d.id);
+                    if let Err(e) = db.delete_draft(d.id) {
+                        tracing::warn!(err = %e, "删除草稿失败");
+                    }
                 }
                 if drafts.is_empty() {
                     self.drafts_picker = None;
@@ -455,7 +457,9 @@ impl App {
                         return;
                     }
                     if let (Some(did), Some(db)) = (cs.draft_id, self.engine.cache()) {
-                        let _ = db.delete_draft(did);
+                        if let Err(e) = db.delete_draft(did) {
+                            tracing::warn!(err = %e, "删除草稿失败");
+                        }
                     }
                     let acct = self.accounts[cs.account_idx].clone();
                     let sent_folder = self.sent_folder_for(&acct.id);

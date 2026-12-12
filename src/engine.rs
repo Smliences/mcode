@@ -201,15 +201,19 @@ impl Engine {
         let Some(db) = self.cache.clone() else { return mails };
         let acct = account_id.to_string();
         let to_store = mails.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
             if !folders.is_empty() {
-                let _ = db.save_folders(&acct, &folders);
+                if let Err(e) = db.save_folders(&acct, &folders) {
+                    tracing::warn!(account = %acct, err = %e, "缓存文件夹列表失败");
+                }
             }
             if !to_store.is_empty() {
-                let _ = db.upsert_mails(&to_store);
+                if let Err(e) = db.upsert_mails(&to_store) {
+                    tracing::warn!(account = %acct, count = to_store.len(), err = %e, "写入邮件缓存失败");
+                }
             }
             for (f, c) in &cursors {
-                let _ = db.save_sync_state(
+                if let Err(e) = db.save_sync_state(
                     &acct,
                     f,
                     &SyncStateRow {
@@ -218,7 +222,9 @@ impl Engine {
                         max_uid: c.max_uid,
                         exists_count: c.exists,
                     },
-                );
+                ) {
+                    tracing::warn!(account = %acct, folder = %f, err = %e, "写入同步游标失败");
+                }
             }
             if !flag_updates.is_empty() {
                 if let Err(e) = db.apply_flag_updates(&acct, &flag_updates) {
@@ -226,7 +232,10 @@ impl Engine {
                 }
             }
         })
-        .await;
+        .await
+        {
+            tracing::warn!(account = %account_id, err = %e, "缓存落盘任务异常中止");
+        }
         // 既然已经落盘 SQLite，从常驻内存中剥离大体积 raw_html / raw_headers（按 o / s 时 0.05ms 按需读取）
         for m in &mut mails {
             m.raw_html = None;
@@ -249,13 +258,17 @@ impl Engine {
         let Some(db) = self.cache.clone() else { return };
         tokio::task::spawn_blocking(move || {
             if !folders.is_empty() {
-                let _ = db.save_folders(&account_id, &folders);
+                if let Err(e) = db.save_folders(&account_id, &folders) {
+                    tracing::warn!(account = %account_id, err = %e, "缓存文件夹列表失败");
+                }
             }
             if !mails.is_empty() {
-                let _ = db.upsert_mails(&mails);
+                if let Err(e) = db.upsert_mails(&mails) {
+                    tracing::warn!(account = %account_id, count = mails.len(), err = %e, "写入邮件缓存失败");
+                }
             }
             for (f, c) in &cursors {
-                let _ = db.save_sync_state(
+                if let Err(e) = db.save_sync_state(
                     &account_id,
                     f,
                     &SyncStateRow {
@@ -264,7 +277,9 @@ impl Engine {
                         max_uid: c.max_uid,
                         exists_count: c.exists,
                     },
-                );
+                ) {
+                    tracing::warn!(account = %account_id, folder = %f, err = %e, "写入同步游标失败");
+                }
             }
             if !flag_updates.is_empty() {
                 if let Err(e) = db.apply_flag_updates(&account_id, &flag_updates) {
@@ -759,7 +774,9 @@ impl Engine {
                     let mut ui_mail = mail.clone();
                     if let Some(db) = engine.cache.clone() {
                         let _ = tokio::task::spawn_blocking(move || {
-                            let _ = db.upsert_mails(std::slice::from_ref(&mail));
+                            if let Err(e) = db.upsert_mails(std::slice::from_ref(&mail)) {
+                                tracing::warn!(err = %e, "写入完整正文缓存失败");
+                            }
                         })
                         .await;
                         ui_mail.raw_html = None;
