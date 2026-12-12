@@ -52,7 +52,7 @@ impl CacheDb {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let conn = Connection::open(path).with_context(|| format!("打开 SQLite {}", path.display()))?;
+        let mut conn = Connection::open(path).with_context(|| format!("打开 SQLite {}", path.display()))?;
         crate::config::chmod600(path);
         conn.execute_batch(
             r#"
@@ -106,10 +106,9 @@ impl CacheDb {
                 INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
                 VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
             END;
-            -- 旧版本对任意 UPDATE 都重建 FTS 索引，标已读/标星会白白重新分词整封正文；
-            -- 先删旧触发器，再只对真正参与索引的列建触发器（对已有缓存库也生效）
-            DROP TRIGGER IF EXISTS mails_au;
-            CREATE TRIGGER mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
+            -- 只对真正参与 FTS 索引的列建触发器，标已读/标星不再重新分词整封正文。
+            -- 旧库里已存在的同名触发器由下方 migrate_mails_au_if_needed 一次性迁移。
+            CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
                 INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
                 VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
                 INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
@@ -153,6 +152,9 @@ impl CacheDb {
         let _ = conn.execute("ALTER TABLE mails ADD COLUMN in_reply_to TEXT", []);
         let _ = conn.execute("ALTER TABLE mails ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'", []);
         let _ = conn.execute("ALTER TABLE mails ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0", []);
+        // 旧版 mails_au 是「任意 UPDATE 都重建 FTS」，仅在需要时一次性迁移，
+        // 避免每次启动都做 DDL 写库（多进程并发打开时还会互相锁）
+        migrate_mails_au_if_needed(&mut conn)?;
         Ok(CacheDb { path: path.to_path_buf(), conn: Mutex::new(conn) })
     }
 
@@ -710,6 +712,50 @@ fn sanitize_fts5(input: &str) -> String {
         .join(" ")
 }
 
+/// 判断现有 mails_au 触发器是否需要迁移为「仅索引列变更才重建」的新版本。
+/// 新库在建表批次里已用 CREATE TRIGGER IF NOT EXISTS 建好，因此查不到时无需迁移。
+fn mails_au_needs_migration(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'mails_au'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(match sql {
+        None => false,
+        Some(def) => !def.to_ascii_uppercase().contains("AFTER UPDATE OF"),
+    })
+}
+
+/// 把旧版 mails_au（AFTER UPDATE，任意列变更都重建 FTS）迁移到新定义。
+///
+/// 平时只是一次只读查询，不申请写锁；只有确实需要迁移时，
+/// 才用 BEGIN IMMEDIATE 拿写锁并在事务内二次确认，避免多进程并发打开
+/// 时交错执行 DDL 而报 `trigger mails_au already exists`。
+fn migrate_mails_au_if_needed(conn: &mut Connection) -> Result<()> {
+    if !mails_au_needs_migration(conn)? {
+        return Ok(());
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    // 拿到写锁后重新检查：可能已被另一个进程迁移完成
+    if mails_au_needs_migration(&tx)? {
+        tx.execute_batch(
+            r#"
+            DROP TRIGGER IF EXISTS mails_au;
+            CREATE TRIGGER IF NOT EXISTS mails_au AFTER UPDATE OF subject, body, from_email, from_name, service ON mails BEGIN
+                INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+                INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+            END;
+            "#,
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -904,6 +950,112 @@ mod tests {
         assert!(second.unread && !second.flagged, "未列出的行不应变化");
         let sent = db.load_mails("qq", Some("Sent"), 10).unwrap();
         assert!(!sent[0].unread && !sent[0].flagged, "跨文件夹的更新应生效");
+        cleanup(&p);
+    }
+
+    fn trigger_sql(db: &CacheDb) -> Option<String> {
+        db.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'mails_au'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    }
+
+    fn schema_version(path: &std::path::Path) -> i64 {
+        let conn = Connection::open(path).unwrap();
+        conn.query_row("PRAGMA schema_version", [], |row| row.get(0)).unwrap()
+    }
+
+    /// 旧版 mails_au（不带 OF 列）在再次 open 时自动迁移到新定义
+    #[test]
+    fn migrates_legacy_mails_au_trigger_on_open() {
+        let (db, p) = temp_db("au-migrate");
+        // 还原成旧版触发器：任意 UPDATE 都会重建 FTS
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                r#"
+                DROP TRIGGER mails_au;
+                CREATE TRIGGER mails_au AFTER UPDATE ON mails BEGIN
+                    INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                    VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+                    INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                    VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+                END;
+                "#,
+            )
+            .unwrap();
+        assert!(!trigger_sql(&db).unwrap().to_ascii_uppercase().contains("AFTER UPDATE OF"));
+        drop(db);
+
+        let reopened = CacheDb::open(&p).unwrap();
+        let def = trigger_sql(&reopened).expect("触发器应存在");
+        assert!(
+            def.to_ascii_uppercase().contains("AFTER UPDATE OF"),
+            "旧触发器应在 open 时被迁移：{def}"
+        );
+        // 迁移后标已读不应重建 FTS：搜索仍能命中原始正文
+        let m = mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "code 482913", 1);
+        reopened.upsert_mails(&[m]).unwrap();
+        reopened.update_flags("qq", "INBOX", 1, Some(false), None).unwrap();
+        let hits = reopened.search_fts(&["qq".to_string()], "482913", 10).unwrap();
+        assert_eq!(hits.len(), 1, "标志更新不应破坏 FTS 索引");
+        drop(reopened);
+        cleanup(&p);
+    }
+
+    /// 新库重复打开不做 DDL：schema_version 不再增长
+    #[test]
+    fn reopen_does_not_bump_schema_version() {
+        let (db, p) = temp_db("schema-version");
+        drop(db);
+        let v1 = schema_version(&p);
+
+        for _ in 0..3 {
+            let db = CacheDb::open(&p).unwrap();
+            drop(db);
+        }
+        let v2 = schema_version(&p);
+        assert_eq!(v1, v2, "重复打开不应修改 schema（{v1} -> {v2}）");
+        cleanup(&p);
+    }
+
+    /// 多线程并发打开同一个库不应因触发器重建而报错
+    #[test]
+    fn concurrent_open_after_legacy_trigger_is_safe() {
+        let (db, p) = temp_db("au-concurrent");
+        db.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                r#"
+                DROP TRIGGER mails_au;
+                CREATE TRIGGER mails_au AFTER UPDATE ON mails BEGIN
+                    INSERT INTO mails_fts(mails_fts, rowid, subject, body, from_email, from_name, service)
+                    VALUES ('delete', old.rowid_id, old.subject, old.body, old.from_email, COALESCE(old.from_name,''), COALESCE(old.service,''));
+                    INSERT INTO mails_fts(rowid, subject, body, from_email, from_name, service)
+                    VALUES (new.rowid_id, new.subject, new.body, new.from_email, COALESCE(new.from_name,''), COALESCE(new.service,''));
+                END;
+                "#,
+            )
+            .unwrap();
+        drop(db);
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || CacheDb::open(&p).map(|_| ()))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().expect("并发 open 不应失败");
+        }
         cleanup(&p);
     }
 }
