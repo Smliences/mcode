@@ -13,11 +13,15 @@ pub enum SecretRef {
     Op(String),
     Keychain { service: String, account: String },
     Cmd(String),
+    OAuth2,
 }
 
 impl SecretRef {
     pub fn parse(s: &str) -> Result<SecretRef> {
         let s = s.trim();
+        if s.eq_ignore_ascii_case("oauth2") {
+            return Ok(SecretRef::OAuth2);
+        }
         if let Some(v) = s.strip_prefix("env:") {
             if v.is_empty() {
                 bail!("env: 后面需要变量名");
@@ -46,6 +50,7 @@ impl SecretRef {
             SecretRef::Op(v) => v.clone(),
             SecretRef::Keychain { service, account } => format!("keychain:{service}/{account}"),
             SecretRef::Cmd(c) => format!("cmd:{c}"),
+            SecretRef::OAuth2 => "oauth2".into(),
         }
     }
 }
@@ -67,16 +72,19 @@ impl Resolver {
     }
 
     pub fn env_map(&self) -> HashMap<String, String> {
-        let mut g = self.env_cache.lock().unwrap();
+        let mut g = self.env_cache.lock().unwrap_or_else(|e| e.into_inner());
         if g.is_none() {
             *g = Some(read_env_file(&self.env_file).unwrap_or_default());
         }
-        g.as_ref().unwrap().clone()
+        g.as_ref().cloned().unwrap_or_default()
     }
 
     pub fn resolve(&self, r: &SecretRef) -> Result<String> {
+        if matches!(r, SecretRef::OAuth2) {
+            bail!("该账号使用 OAuth2 认证，请先运行 mcode account auth <id>");
+        }
         let key = r.describe();
-        if let Some(v) = self.cache.lock().unwrap().get(&key) {
+        if let Some(v) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(v.clone());
         }
         let v = match r {
@@ -88,15 +96,40 @@ impl Resolver {
                 }
             }
             SecretRef::Op(uri) => run_capture(Command::new("op").args(["read", "--no-newline", uri])).context("1Password op read 失败（op 已登录吗？）")?,
-            SecretRef::Keychain { service, account } => run_capture(Command::new("security").args(["find-generic-password", "-s", service, "-a", account, "-w"]))
-                .with_context(|| format!("钥匙串里没有 {service}/{account}"))?,
-            SecretRef::Cmd(c) => run_capture(Command::new("sh").args(["-c", c])).context("cmd: 凭据命令执行失败")?,
+            SecretRef::Keychain { service, account } => {
+                #[cfg(target_os = "macos")]
+                {
+                    run_capture(Command::new("security").args(["find-generic-password", "-s", service, "-a", account, "-w"]))
+                        .with_context(|| format!("钥匙串里没有 {service}/{account}"))?
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (service, account);
+                    bail!("keychain: 仅支持 macOS，请改用 env: 或 cmd:");
+                }
+            }
+            SecretRef::Cmd(c) => {
+                #[cfg(target_os = "windows")]
+                let mut cmd = {
+                    let mut x = Command::new("cmd");
+                    x.args(["/C", c]);
+                    x
+                };
+                #[cfg(not(target_os = "windows"))]
+                let mut cmd = {
+                    let mut x = Command::new("sh");
+                    x.args(["-c", c]);
+                    x
+                };
+                run_capture(&mut cmd).context("cmd: 凭据命令执行失败")?
+            }
+            SecretRef::OAuth2 => unreachable!(),
         };
         let v = v.trim_end_matches(['\n', '\r']).to_string();
         if v.is_empty() {
             bail!("{} 解析结果为空", key);
         }
-        self.cache.lock().unwrap().insert(key, v.clone());
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, v.clone());
         Ok(v)
     }
 }

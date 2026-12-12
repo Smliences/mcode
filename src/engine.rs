@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::account::Account;
+use crate::account::{Account, AuthMode};
 use crate::imap::conn::{friendly, FriendlyError};
-use crate::imap::idle::{wait_idle_once, IdleOutcome};
+use crate::imap::idle::{run_idle_session_loop, IdleLoopExit};
 use crate::imap::ops;
 use crate::imap::sync::{fetch_account, fetch_single_folder, test_login, FetchOptions, FolderCursor};
 use crate::mail::{FolderInfo, FolderKind, Mail};
@@ -80,8 +80,11 @@ pub enum EngineEvent {
         account: String,
         error: FriendlyError,
     },
-    /// IDLE 推送检测到某账号有新邮件，通知 TUI 立刻增量拉取该账号
-    IdlePoke(String),
+    /// 按需拉取完整邮件正文成功（超过 128KB 截断的邮件）
+    FullMailLoaded {
+        account: String,
+        mail: Mail,
+    },
     /// IDLE 连接状态变化（用于侧边栏实时显示 ⚡ 状态）
     IdleStatusChanged {
         account: String,
@@ -134,8 +137,16 @@ impl Engine {
         self.cache.as_ref()
     }
 
+    /// 统一解析账号认证凭据：密码账号走 Resolver，OAuth2 账号走 Token 读取与自动续期
+    pub async fn resolve_credential(&self, acct: &Account, timeout: Duration) -> anyhow::Result<String> {
+        match acct.auth {
+            AuthMode::Password => self.resolver.resolve(&acct.password),
+            AuthMode::OAuth2 => crate::oauth::get_valid_access_token(acct, timeout).await,
+        }
+    }
+
     fn host_sem(&self, host: &str) -> Arc<Semaphore> {
-        let mut g = self.host_sems.lock().unwrap();
+        let mut g = self.host_sems.lock().unwrap_or_else(|e| e.into_inner());
         g.entry(host.to_ascii_lowercase())
             .or_insert_with(|| Arc::new(Semaphore::new(self.per_host_limit)))
             .clone()
@@ -151,22 +162,22 @@ impl Engine {
     }
 
     pub fn should_skip_backoff(&self, account_id: &str) -> Option<Instant> {
-        let g = self.backoff.lock().unwrap();
+        let g = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.get(account_id)?;
         let next = entry.next_try?;
         if Instant::now() < next { Some(next) } else { None }
     }
 
     pub fn reset_backoff(&self, account_id: &str) {
-        self.backoff.lock().unwrap().remove(account_id);
+        self.backoff.lock().unwrap_or_else(|e| e.into_inner()).remove(account_id);
     }
 
     pub fn reset_all_backoff(&self) {
-        self.backoff.lock().unwrap().clear();
+        self.backoff.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn record_failure(&self, account_id: &str) -> Instant {
-        let mut g = self.backoff.lock().unwrap();
+        let mut g = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
         let entry = g.entry(account_id.to_string()).or_default();
         entry.failures = entry.failures.saturating_add(1);
         let next = Instant::now() + Self::backoff_duration(entry.failures);
@@ -247,7 +258,7 @@ impl Engine {
                 let _ = tx.send(EngineEvent::SyncStarted(acct.id.clone()));
                 let started = Instant::now();
 
-                let password = match engine.resolver.resolve(&acct.password) {
+                let password = match engine.resolve_credential(&acct, acct_opts.timeout).await {
                     Ok(p) => p,
                     Err(e) => {
                         let retry_at = engine.record_failure(&acct.id);
@@ -321,7 +332,7 @@ impl Engine {
                 let _host = host_sem.acquire().await.expect("host semaphore");
 
                 let started = Instant::now();
-                let password = match engine.resolver.resolve(&acct.password) {
+                let password = match engine.resolve_credential(&acct, timeout).await {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = tx.send(EngineEvent::SyncFailed {
@@ -390,7 +401,7 @@ impl Engine {
             let host_sem = engine.host_sem(&acct.host);
             let _host = host_sem.acquire().await.expect("host semaphore");
             let started = Instant::now();
-            let pw = match engine.resolver.resolve(&acct.password) {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
@@ -446,7 +457,7 @@ impl Engine {
                     let _global = engine.global_sem.acquire().await.expect("semaphore");
                     let host_sem = engine.host_sem(&acct.host);
                     let _host = host_sem.acquire().await.expect("host semaphore");
-                    let pw = match engine.resolver.resolve(&acct.password) {
+                    let pw = match engine.resolve_credential(&acct, timeout).await {
                         Ok(p) => p,
                         Err(e) => {
                             let _ = tx.send(EngineEvent::SearchFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
@@ -482,7 +493,7 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let pw = match engine.resolver.resolve(&acct.password) {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
@@ -506,33 +517,75 @@ impl Engine {
         });
     }
 
-    /// 后台写操作：标星/取消标星
+    /// 后台写操作：批量标星/取消标星
     pub fn op_set_flagged_async(
         self: &Arc<Self>,
         acct: Account,
         folder: String,
-        uid: u32,
+        uids: Vec<u32>,
         flagged: bool,
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let pw = match engine.resolver.resolve(&acct.password) {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
                     return;
                 }
             };
-            match ops::set_flagged(&acct, &pw, &folder, uid, flagged, timeout).await {
+            match ops::set_flagged_batch(&acct, &pw, &folder, &uids, flagged, timeout).await {
                 Ok(()) => {
                     if let Some(db) = &engine.cache {
-                        let _ = db.update_flags(&acct.id, &folder, uid, None, Some(flagged));
+                        for &u in &uids {
+                            let _ = db.update_flags(&acct.id, &folder, u, None, Some(flagged));
+                        }
+                    }
+                    let msg = if flagged {
+                        format!("已标星 ★（{} 封）", uids.len())
+                    } else {
+                        format!("已取消标星（{} 封）", uids.len())
+                    };
+                    let _ = tx.send(EngineEvent::OpDone { account: acct.id, message: msg });
+                }
+                Err(e) => {
+                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
+                }
+            }
+        });
+    }
+
+    /// 后台写操作：批量删除邮件（移到废纸篓或彻底删除）
+    pub fn op_delete_async(
+        self: &Arc<Self>,
+        acct: Account,
+        folder: String,
+        uids: Vec<u32>,
+        trash_folder: Option<String>,
+        timeout: Duration,
+        tx: mpsc::UnboundedSender<EngineEvent>,
+    ) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
+                    return;
+                }
+            };
+            match ops::delete_mails(&acct, &pw, &folder, &uids, trash_folder.as_deref(), timeout).await {
+                Ok(()) => {
+                    if let Some(db) = &engine.cache {
+                        for &u in &uids {
+                            let _ = db.delete_cached_mail(&acct.id, &folder, u);
+                        }
                     }
                     let _ = tx.send(EngineEvent::OpDone {
                         account: acct.id,
-                        message: if flagged { "已标星 ★".into() } else { "已取消标星".into() },
+                        message: format!("已删除 {} 封邮件", uids.len()),
                     });
                 }
                 Err(e) => {
@@ -542,31 +595,37 @@ impl Engine {
         });
     }
 
-    /// 后台写操作：删除邮件（移到废纸篓或彻底删除）
-    pub fn op_delete_async(
+    /// 后台写操作：批量移动邮件（移回收件箱 / 归档）
+    pub fn op_move_async(
         self: &Arc<Self>,
         acct: Account,
         folder: String,
-        uid: u32,
-        trash_folder: Option<String>,
+        uids: Vec<u32>,
+        dest: String,
+        label: String,
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let pw = match engine.resolver.resolve(&acct.password) {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
                     return;
                 }
             };
-            match ops::delete_mail(&acct, &pw, &folder, uid, trash_folder.as_deref(), timeout).await {
+            match ops::move_mails(&acct, &pw, &folder, &uids, &dest, timeout).await {
                 Ok(()) => {
                     if let Some(db) = &engine.cache {
-                        let _ = db.delete_cached_mail(&acct.id, &folder, uid);
+                        for &u in &uids {
+                            let _ = db.delete_cached_mail(&acct.id, &folder, u);
+                        }
                     }
-                    let _ = tx.send(EngineEvent::OpDone { account: acct.id, message: "已删除邮件".into() });
+                    let _ = tx.send(EngineEvent::OpDone {
+                        account: acct.id,
+                        message: format!("{label}（{} 封）", uids.len()),
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
@@ -575,32 +634,31 @@ impl Engine {
         });
     }
 
-    /// 后台写操作：移动邮件（移回收件箱 / 归档）
-    pub fn op_move_async(
+    /// 按需拉取单封完整正文（超过 128KB 被截断的邮件）
+    pub fn op_fetch_full_mail_async(
         self: &Arc<Self>,
         acct: Account,
         folder: String,
+        kind: FolderKind,
         uid: u32,
-        dest: String,
-        label: String,
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let pw = match engine.resolver.resolve(&acct.password) {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
                     return;
                 }
             };
-            match ops::move_mail(&acct, &pw, &folder, uid, &dest, timeout).await {
-                Ok(()) => {
+            match ops::fetch_full_mail(&acct, &pw, &folder, kind, uid, timeout).await {
+                Ok(mail) => {
                     if let Some(db) = &engine.cache {
-                        let _ = db.delete_cached_mail(&acct.id, &folder, uid);
+                        let _ = db.upsert_mails(std::slice::from_ref(&mail));
                     }
-                    let _ = tx.send(EngineEvent::OpDone { account: acct.id, message: label });
+                    let _ = tx.send(EngineEvent::FullMailLoaded { account: acct.id, mail });
                 }
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
@@ -621,7 +679,7 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let pw = match engine.resolver.resolve(&acct.password) {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
@@ -639,17 +697,18 @@ impl Engine {
         });
     }
 
-    /// 后台发送邮件并通过事件流回报结果
+    /// 后台发送邮件并通过事件流回报结果（开启 append_sent 时自动 IMAP APPEND 写入已发送箱）
     pub fn send_async(
         self: &Arc<Self>,
         acct: Account,
         mail: crate::smtp::OutgoingMail,
+        sent_folder: Option<String>,
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
-            let pw = match engine.resolver.resolve(&acct.password) {
+            let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(EngineEvent::MailSendFailed {
@@ -660,8 +719,11 @@ impl Engine {
                 }
             };
             let to_str = mail.to.join(", ");
-            match crate::smtp::send_mail(&acct, &pw, &mail, timeout).await {
-                Ok(_) => {
+            match crate::smtp::send_mail_with_raw(&acct, &pw, &mail, timeout).await {
+                Ok((_, raw_mime)) => {
+                    if acct.append_sent {
+                        let _ = ops::append_to_sent(&acct, &pw, sent_folder.as_deref(), &raw_mime, timeout).await;
+                    }
                     let _ = tx.send(EngineEvent::MailSent { account: acct.id, to: to_str });
                 }
                 Err(e) => {
@@ -674,10 +736,11 @@ impl Engine {
         });
     }
 
-    /// 为单个账号立刻启动后台 IMAP IDLE 实时推送监听（不再硬等待；首屏同步完成后调用）
+    /// 为单个账号启动同连接复用 IMAP IDLE 实时推送监听（唤醒后原地拉信并落库，省去重新握手）
     pub fn spawn_idle_watcher_for(
         self: &Arc<Self>,
         acct: Account,
+        inbox_limit: u32,
         conn_timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) -> tokio::task::JoinHandle<()> {
@@ -685,34 +748,72 @@ impl Engine {
         tokio::spawn(async move {
             let mut retry_delay = Duration::from_secs(10);
             loop {
-                let Ok(pw) = engine.resolver.resolve(&acct.password) else { break };
-                let tx_on = tx.clone();
-                let acct_id = acct.id.clone();
-                let res = wait_idle_once(&acct, &pw, conn_timeout, Duration::from_secs(300), move || {
-                    let _ = tx_on.send(EngineEvent::IdleStatusChanged {
-                        account: acct_id,
-                        status: IdleStatus::Active,
+                let Ok(pw) = engine.resolve_credential(&acct, conn_timeout).await else {
+                    let _ = tx.send(EngineEvent::IdleStatusChanged {
+                        account: acct.id.clone(),
+                        status: IdleStatus::Inactive,
                     });
-                })
-                .await;
-                match res {
-                    Ok(IdleOutcome::Changed) => {
-                        retry_delay = Duration::from_secs(10);
-                        if tx.send(EngineEvent::IdlePoke(acct.id.clone())).is_err() {
-                            break;
+                    tokio::time::sleep(retry_delay).await;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
+                    continue;
+                };
+                let cached_inbox = engine
+                    .cache
+                    .as_ref()
+                    .and_then(|db| db.load_sync_states(&acct.id).ok())
+                    .and_then(|mut m| m.remove("INBOX"));
+
+                let tx_active = tx.clone();
+                let acct_id_active = acct.id.clone();
+                let tx_fetch = tx.clone();
+                let acct_id_fetch = acct.id.clone();
+                let eng_fetch = Arc::clone(&engine);
+
+                let res = run_idle_session_loop(
+                    &acct,
+                    &pw,
+                    conn_timeout,
+                    Duration::from_secs(300),
+                    inbox_limit,
+                    cached_inbox,
+                    move || {
+                        let _ = tx_active.send(EngineEvent::IdleStatusChanged {
+                            account: acct_id_active.clone(),
+                            status: IdleStatus::Active,
+                        });
+                    },
+                    move |batch| {
+                        let mut cursors = HashMap::new();
+                        let mut max_uids = HashMap::new();
+                        if batch.cursor.max_uid > 0 {
+                            max_uids.insert("INBOX".to_string(), batch.cursor.max_uid);
                         }
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    Ok(IdleOutcome::Timeout) => {
-                        retry_delay = Duration::from_secs(10);
-                    }
-                    Ok(IdleOutcome::Unsupported) => {
+                        cursors.insert("INBOX".to_string(), batch.cursor);
+                        eng_fetch.persist_fetch(&acct_id_fetch, &batch.mails, &cursors, &[], &batch.flag_updates);
+                        tx_fetch
+                            .send(EngineEvent::MailsArrived {
+                                account: acct_id_fetch.clone(),
+                                mails: batch.mails,
+                                max_uids,
+                                cursors,
+                                folders: vec![],
+                                flag_updates: batch.flag_updates,
+                                merge_mode: true,
+                            })
+                            .is_ok()
+                    },
+                )
+                .await;
+
+                match res {
+                    Ok(IdleLoopExit::Unsupported) => {
                         let _ = tx.send(EngineEvent::IdleStatusChanged {
                             account: acct.id.clone(),
                             status: IdleStatus::Unsupported,
                         });
                         break;
                     }
+                    Ok(IdleLoopExit::Stopped) => break,
                     Err(_) => {
                         let _ = tx.send(EngineEvent::IdleStatusChanged {
                             account: acct.id.clone(),
@@ -766,7 +867,7 @@ impl Engine {
                 let host_sem = engine.host_sem(&acct.host);
                 let _host = host_sem.acquire().await.expect("host semaphore");
                 let started = Instant::now();
-                let res = match engine.resolver.resolve(&acct.password) {
+                let res = match engine.resolve_credential(&acct, timeout).await {
                     Ok(pw) => test_login(&acct, &pw, timeout).await.map_err(|e| friendly(&acct, &e)),
                     Err(e) => Err(friendly(&acct, &e)),
                 };

@@ -21,6 +21,7 @@ pub fn parse_raw(
 ) -> Mail {
     let parser = MessageParser::default();
     let raw_headers = extract_raw_headers(raw);
+    let truncated = raw.len() >= crate::imap::sync::PARTIAL_FETCH_LIMIT;
 
     let Some(msg) = parser.parse(raw) else {
         return Mail {
@@ -30,11 +31,14 @@ pub fn parse_raw(
             uid,
             uidvalidity,
             message_id: None,
+            in_reply_to: None,
+            references: vec![],
             date: internal_date.unwrap_or_else(Local::now),
             from: Address::default(),
             to: vec![],
             subject: "(无法解析邮件)".into(),
             body: String::from_utf8_lossy(raw).chars().take(4000).collect(),
+            truncated,
             emphasis: vec![],
             raw_html: None,
             raw_headers,
@@ -137,6 +141,8 @@ pub fn parse_raw(
         .collect();
 
     let message_id = msg.message_id().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let in_reply_to = header_ids(msg.in_reply_to()).into_iter().next();
+    let references = header_ids(msg.references());
 
     let mut mail = Mail {
         account: account.to_string(),
@@ -145,11 +151,14 @@ pub fn parse_raw(
         uid,
         uidvalidity,
         message_id,
+        in_reply_to,
+        references,
         date,
         from,
         to,
         subject,
         body,
+        truncated,
         emphasis,
         raw_html,
         raw_headers,
@@ -173,6 +182,23 @@ fn extract_raw_headers(raw: &[u8]) -> String {
         .or_else(|| raw.windows(2).position(|w| w == b"\n\n"))
         .unwrap_or_else(|| raw.len().min(4096));
     String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+fn header_ids(hv: &mail_parser::HeaderValue<'_>) -> Vec<String> {
+    match hv {
+        mail_parser::HeaderValue::Text(t) => t
+            .split_whitespace()
+            .map(|s| s.trim_matches(['<', '>', ',', ';']).to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        mail_parser::HeaderValue::TextList(list) => list
+            .iter()
+            .flat_map(|t| t.split_whitespace())
+            .map(|s| s.trim_matches(['<', '>', ',', ';']).to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => vec![],
+    }
 }
 
 fn html_to_text(html: &str) -> String {

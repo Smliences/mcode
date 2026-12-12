@@ -70,6 +70,16 @@ pub async fn run(
             }
             Ok(0)
         }
+        AccountCmd::Auth { id } => {
+            let acct = accounts
+                .iter()
+                .find(|a| a.id == id)
+                .ok_or_else(|| anyhow!("找不到账号 {id}"))?;
+            let path = crate::oauth::authorize_device_flow(acct, timeout).await?;
+            println!("✓ 账号 {id} OAuth2 授权完成，令牌已保存到 {}（权限 600）", path.display());
+            println!("  请确保 config.toml 中该账号已配置 auth = \"oauth2\"，然后运行 mcode doctor 验证。");
+            Ok(0)
+        }
         AccountCmd::Providers => {
             println!("{:<10} {:<28} {:<8} {:<8} {}", "预设名", "IMAP", "代理", "IMAP ID", "域名");
             println!("{}", "-".repeat(88));

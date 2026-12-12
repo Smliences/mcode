@@ -95,6 +95,15 @@ fn draw_topbar(f: &mut Frame, app: &App, area: Rect) {
     if app.folder_view != FolderView::DefaultInboxSpam {
         spans.push(Span::styled(format!(" [文件夹:{}]", app.folder_view.label()), Style::default().fg(Color::LightCyan)));
     }
+    if app.threaded {
+        spans.push(Span::styled(" [会话]", Style::default().fg(Color::Cyan)));
+    }
+    if !app.selected_keys.is_empty() {
+        spans.push(Span::styled(
+            format!(" [已选 {}]", app.selected_keys.len()),
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+    }
     if app.write_enabled {
         spans.push(Span::styled(" [可写]", Style::default().fg(Color::Green)));
     }
@@ -115,6 +124,9 @@ fn draw_topbar(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
     if app.preview_zoom {
+        app.pane_areas.sidebar = None;
+        app.pane_areas.list = None;
+        app.pane_areas.preview = Some(area);
         draw_preview(f, app, area);
         return;
     }
@@ -124,6 +136,9 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(22), Constraint::Percentage(46), Constraint::Min(30)])
             .split(area);
+        app.pane_areas.sidebar = Some(cols[0]);
+        app.pane_areas.list = Some(cols[1]);
+        app.pane_areas.preview = Some(cols[2]);
         draw_sidebar(f, app, cols[0]);
         draw_list(f, app, cols[1]);
         draw_preview(f, app, cols[2]);
@@ -132,6 +147,9 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
             .split(area);
+        app.pane_areas.sidebar = None;
+        app.pane_areas.list = Some(cols[0]);
+        app.pane_areas.preview = Some(cols[1]);
         draw_list(f, app, cols[0]);
         draw_preview(f, app, cols[1]);
     } else {
@@ -139,6 +157,9 @@ fn draw_main(f: &mut Frame, app: &mut App, area: Rect) {
             .direction(Direction::Vertical)
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(area);
+        app.pane_areas.sidebar = None;
+        app.pane_areas.list = Some(rows[0]);
+        app.pane_areas.preview = Some(rows[1]);
         draw_list(f, app, rows[0]);
         draw_preview(f, app, rows[1]);
     }
@@ -233,8 +254,9 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
 
     let mut items: Vec<ListItem> = Vec::with_capacity(vis_len + err_lines.len() + 1);
     for i in 0..vis_len {
+        let prefix = app.visible_row_at(i).map(|r| r.thread_prefix.as_str()).unwrap_or("");
         if let Some(m) = app.visible_mail_at(i) {
-            items.push(mail_row(app, m, inner_w));
+            items.push(mail_row(app, m, prefix, inner_w));
         }
     }
 
@@ -270,8 +292,11 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_stateful_widget(list, area, &mut app.list_state);
 }
 
-fn mail_row(app: &App, m: &Mail, width: usize) -> ListItem<'static> {
-    let dot = if m.flagged {
+fn mail_row(app: &App, m: &Mail, thread_prefix: &str, width: usize) -> ListItem<'static> {
+    let checked = app.is_checked(m);
+    let dot = if checked {
+        Span::styled("✓", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+    } else if m.flagged {
         Span::styled("★", Style::default().fg(Color::Yellow))
     } else if m.unread {
         Span::styled("●", Style::default().fg(Color::Cyan))
@@ -304,7 +329,7 @@ fn mail_row(app: &App, m: &Mail, width: usize) -> ListItem<'static> {
 
     let folder_tag = m.folder.short_tag().map(|t| format!("[{t}] ")).unwrap_or_default();
     let subj_w = width.saturating_sub(28 + right_w);
-    let subj_full = format!("{folder_tag}{}", m.subject);
+    let subj_full = format!("{thread_prefix}{folder_tag}{}", m.subject);
     let subj_s = pad_width(&subj_full, subj_w);
 
     let subj_style = if m.folder.is_spam() {
@@ -452,6 +477,14 @@ fn draw_preview(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
+    if mail.truncated {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "── 正文超过 128KB 已截断，按 L 拉取完整正文 ──",
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        )));
+    }
+
     let wrapped_rows: usize = lines
         .iter()
         .map(|l| {
@@ -499,12 +532,12 @@ fn draw_bottombar(f: &mut Frame, app: &App, area: Rect) {
         Line::from(vec![Span::styled(format!(" {toast}"), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))])
     } else if app.focus == Focus::Preview {
         Line::from(Span::styled(
-            " j/k 滚动  1-9 开链接  z 全屏  S 下附件  c 复制码  m/a/f 写/回/转  t 已读  d 删  h/Esc 回列表",
+            " j/k 滚动  1-9 开链接  z 全屏  L 拉全文  S 下附件  c 复制码  m/a/f 写/回/转  t 已读  d 删  h/Esc 回列表",
             theme::muted(),
         ))
     } else {
         Line::from(Span::styled(
-            " h/l 切窗  F 文件夹  D 草稿  m/a/f 写/回/转  S 附件  t/* /d 管信(W开写)  / 本地搜 Ctrl-s 服务器搜  ? 帮助",
+            " h/l 切窗  Space 多选  T 会话  F 文件夹  D 草稿  m/a/f 写/回/转  t/*/d(W开写)  / 搜(Ctrl-s搜服)  ? 帮助",
             theme::muted(),
         ))
     };
@@ -512,25 +545,25 @@ fn draw_bottombar(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let w = 74u16.min(area.width.saturating_sub(4));
-    let h = 25u16.min(area.height.saturating_sub(2));
+    let w = 76u16.min(area.width.saturating_sub(4));
+    let h = 27u16.min(area.height.saturating_sub(2));
     let rect = Rect::new((area.width - w) / 2, (area.height - h) / 2, w, h);
     f.render_widget(Clear, rect);
 
     let lines = vec![
-        Line::from(Span::styled("导航与窗口", theme::title())),
+        Line::from(Span::styled("导航与视图（支持鼠标滚轮与点击，拖选复制按住 Option/Shift）", theme::title())),
         Line::from("  h / l / ← / →     侧栏 ↔ 列表 ↔ 正文     \\    隐藏/显示侧栏"),
         Line::from("  j / k / ↑ / ↓     移动 / 正文滚动         g/G  顶部 / 底部"),
-        Line::from("  z                 正文全屏放大/还原       F    切换文件夹(已发送/废纸篓等)"),
+        Line::from("  z / T             正文全屏 / 切换会话串   F    切换文件夹(已发送/废纸篓等)"),
         Line::from("  Ctrl-d / Ctrl-u   正文翻页                1-9  列表切分组 / 正文开编号链接"),
         Line::from(""),
-        Line::from(Span::styled("取码、发信与附件", theme::title())),
+        Line::from(Span::styled("取码、发信与完整内容", theme::title())),
         Line::from("  Enter / c         复制验证码(Tab换候选)   v/V  复制 / 打开验证链接"),
         Line::from("  m / a / f         写新邮件 / 回复 / 转发  D    本地草稿箱(确认页按p暂存)"),
-        Line::from("  S                 下载完整附件到Downloads o/y  浏览器看HTML / 复制正文"),
+        Line::from("  L / S             拉完整正文 / 下附件     o/y  浏览器看HTML / 复制正文"),
         Line::from(""),
-        Line::from(Span::styled("邮件管理（按 W 开关写权限，或在 config.toml 设 allow_write = true）", theme::title())),
-        Line::from("  t / *             切换已读未读 / 标星★    d    删除到废纸篓(带确认)"),
+        Line::from(Span::styled("邮件管理（按 W 开关写权限；Space 多选批量操作，Esc 清空多选）", theme::title())),
+        Line::from("  t / *             切换已读未读 / 标星★    d    删除到废纸篓(支持多选)"),
         Line::from("  A / I             归档 / 移回收件箱       M    当前列表全部标已读"),
         Line::from(""),
         Line::from(Span::styled("搜索与同步", theme::title())),
@@ -610,9 +643,16 @@ fn draw_confirm_action(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Clear, rect);
 
     let (title, msg) = match act {
-        ConfirmAction::Delete { account, subject, .. } => (
-            "确认删除邮件",
-            format!("将 [{account}] 的「{}」移到废纸篓？", truncate_width(subject, 36)),
+        ConfirmAction::Delete { items } if items.len() == 1 => {
+            let (account, _, _, subject) = &items[0];
+            (
+                "确认删除邮件",
+                format!("将 [{account}] 的「{}」移到废纸篓？", truncate_width(subject, 36)),
+            )
+        }
+        ConfirmAction::Delete { items } => (
+            "确认批量删除邮件",
+            format!("将已选中的 {} 封邮件移到废纸篓？", items.len()),
         ),
         ConfirmAction::MarkAllRead { items } => ("确认全部标为已读", format!("将当前列表中的 {} 封未读邮件全部标为已读？", items.len())),
     };

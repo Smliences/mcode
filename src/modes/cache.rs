@@ -8,9 +8,9 @@ use anyhow::{bail, Result};
 use crate::account::Account;
 use crate::cli::CacheCmd;
 use crate::config::Config;
+use crate::engine::Engine;
 use crate::imap::conn::friendly;
 use crate::imap::ops;
-use crate::secret::Resolver;
 use crate::store::CacheDb;
 
 pub fn run_cache(cmd: CacheCmd, cfg: &Config) -> Result<i32> {
@@ -38,9 +38,33 @@ pub fn run_cache(cmd: CacheCmd, cfg: &Config) -> Result<i32> {
     }
 }
 
+pub fn run_contacts(query: Option<&str>, limit: usize, json: bool) -> Result<i32> {
+    let db = CacheDb::open_default()?;
+    let rows = db.list_known_contacts(query, limit)?;
+    if json {
+        let vals: Vec<_> = rows
+            .into_iter()
+            .map(|(email, name, count)| serde_json::json!({"email": email, "name": name, "count": count}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&vals)?);
+        return Ok(0);
+    }
+    if rows.is_empty() {
+        println!("暂无历史联系人记录（先运行 mcode 同步邮件后会自动积累）");
+        return Ok(0);
+    }
+    for (email, name, count) in rows {
+        match name {
+            Some(n) if !n.is_empty() => println!("  {:<34} {:<18} ({count})", email, n),
+            _ => println!("  {:<34} ({count})", email),
+        }
+    }
+    Ok(0)
+}
+
 pub async fn run_attach(
     accounts: &[Account],
-    resolver: &Arc<Resolver>,
+    engine: &Arc<Engine>,
     uid: u32,
     folder: &str,
     out: Option<String>,
@@ -50,7 +74,7 @@ pub async fn run_attach(
         bail!("请用 -a 指定账号");
     }
     let acct = &accounts[0];
-    let pw = resolver.resolve(&acct.password)?;
+    let pw = engine.resolve_credential(acct, timeout).await?;
     let out_dir = match out {
         Some(p) => crate::config::expand_tilde(&p),
         None => dirs::download_dir().unwrap_or_else(|| crate::config::expand_tilde("~/Downloads")),

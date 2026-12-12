@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::net::TcpStream;
 
 use crate::account::provider::Tls;
-use crate::account::{Account, Proxy, ProxyKind};
+use crate::account::{Account, AuthMode, Proxy, ProxyKind};
 
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Io for T {}
@@ -40,11 +40,15 @@ pub fn friendly(acct: &Account, err: &anyhow::Error) -> FriendlyError {
     let short = if low.contains("unsafe login") {
         "网易拒绝登录：没有发送 IMAP ID 或授权码不对".to_string()
     } else if low.contains("authenticationfailed") || low.contains("login failed") || low.contains("invalid credentials") || low.contains("authentication failed") || low.contains("login fail") || low.contains("password error") || low.contains("[auth]") {
-        match acct.provider_name() {
-            "gmail" => "认证失败：应用专用密码失效或未开两步验证".into(),
-            "outlook" => "认证失败：Outlook 只能用 OAuth 登录".into(),
-            "qq" | "163" | "126" | "yeah" => "认证失败：授权码不对或 IMAP 未开启".into(),
-            _ => "认证失败：用户名或密码不对".into(),
+        if acct.auth == AuthMode::OAuth2 {
+            "OAuth2 认证失败：请重新运行 mcode account auth <id>".into()
+        } else {
+            match acct.provider_name() {
+                "gmail" => "认证失败：应用专用密码失效或未开两步验证".into(),
+                "outlook" => "认证失败：Outlook 请设 auth = \"oauth2\" 并运行 mcode account auth".into(),
+                "qq" | "163" | "126" | "yeah" => "认证失败：授权码不对或 IMAP 未开启".into(),
+                _ => "认证失败：用户名或密码不对".into(),
+            }
         }
     } else if low.contains("凭据") || low.contains(".env") || low.contains("环境变量里都没有") || low.contains("钥匙串") || low.contains("1password") || low.contains("cmd: 凭据") {
         format!("凭据读取失败：{}", err.root_cause())
@@ -179,7 +183,19 @@ async fn starttls(stream: Stream, host: &str) -> Result<Stream> {
     tls_wrap(stream, host).await
 }
 
-/// 建立已登录会话（不含超时，调用方包 timeout）
+struct XOAuth2Auth {
+    payload: String,
+}
+
+impl async_imap::Authenticator for XOAuth2Auth {
+    type Response = String;
+
+    fn process(&mut self, _challenge: &[u8]) -> Self::Response {
+        self.payload.clone()
+    }
+}
+
+/// 建立已登录会话（不含超时，调用方包 timeout）；OAuth2 账号的 `password` 参数为 access_token。
 pub async fn connect(acct: &Account, password: &str) -> Result<ImapSession> {
     let tcp = tcp_connect(acct).await?;
     let (stream, read_greeting) = match acct.tls {
@@ -195,7 +211,16 @@ pub async fn connect(acct: &Account, password: &str) -> Result<ImapSession> {
             None => bail!("服务器没有发送问候就关闭了连接"),
         }
     }
-    let mut session = client.login(&acct.login, password).await.map_err(|(e, _)| anyhow!("登录失败：{e}"))?;
+    let mut session = match acct.auth {
+        AuthMode::Password => client.login(&acct.login, password).await.map_err(|(e, _)| anyhow!("登录失败：{e}"))?,
+        AuthMode::OAuth2 => {
+            let auth = XOAuth2Auth { payload: crate::oauth::xoauth2_raw(&acct.login, password) };
+            client
+                .authenticate("XOAUTH2", auth)
+                .await
+                .map_err(|(e, _)| anyhow!("XOAUTH2 登录失败：{e}"))?
+        }
+    };
     if acct.imap_id {
         session
             .id([("name", Some("mcode")), ("version", Some(env!("CARGO_PKG_VERSION"))), ("vendor", Some("mcode")), ("support-email", Some(acct.email.as_str()))])

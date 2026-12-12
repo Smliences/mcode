@@ -27,15 +27,15 @@
 
 - **不限账号数量，合并时间线**：内置 13 家服务商预设（QQ、腾讯企业邮、163、126、yeah、新浪、搜狐、阿里、139、Gmail、Outlook、Yahoo、Proton），只填邮箱即可自动识别 IMAP/SMTP 与代理策略；支持自定义分组、通配选择、并发限流与失败指数退避。
 - **验证码 & 验证链接自动识别**：内置常见服务专用规则与中英文打分算法，自动拉取收件箱与垃圾箱（`[spam]`），识别 4~8 位数字/字母数字验证码与验证/激活/登录链接，一键复制或浏览器打开。
-- **内置 SQLite (WAL + FTS5) 毫秒级秒开**：静态编入 SQLite，零外部依赖；启动 < 30ms 秒显缓存，后台增量同步（`UIDVALIDITY` + `max_uid`），Gmail/QQ 自动挂 **IMAP IDLE** 实时推送新邮件。
+- **内置 SQLite (WAL + FTS5) 毫秒级秒开**：静态编入 SQLite，零外部依赖；启动 < 30ms 秒显缓存，后台增量同步（`UIDVALIDITY` + `max_uid`），Gmail/QQ 自动挂 **IMAP IDLE 长连接复用**（唤醒后原地拉信，省去重新握手，侧边栏 `⚡` 标识在线，新邮件自动弹 Toast 与系统通知）。
 - **完整日常邮件能力**：
-  - **收发回复转发**：CLI `mcode send` 与 TUI `m` / `a` / `f`（调用 `$EDITOR` 编辑草稿，支持抄送 `Cc`、密送 `Bcc`、多附件、UTF-8 中文编码与发送确认弹窗）。
+  - **收发回复转发与签名**：CLI `mcode send` 与 TUI `m` / `a` / `f`（调用 `$EDITOR` 编辑草稿，支持抄送 `Cc`、密送 `Bcc`、多附件、账号签名 `signature`、常用联系人提示、可选 IMAP `APPEND` 同步到已发送箱）。
+  - **多选批量 & 会话串视图**：按 `Space` 勾选多封邮件批量标已读/标星/归档/删除；按 `T` 切换时间平铺与会话串（Threading）模式；支持鼠标滚轮与点击操作。
   - **全文件夹切换**：自动解码 IMAP Modified UTF-7 中文文件夹名，按 `F` 切换收件箱 / 已发送 / 草稿箱 / 垃圾箱 / 废纸篓 / 归档 / 自定义文件夹。
-  - **邮件管理**：只读优先保护（默认不改未读状态），按 `W` 或配置 `allow_write = true` 开启标已读/未读、标星、删进废纸篓、归档、移回收件箱与批量标已读。
-  - **按需下载附件**：平时每封仅拉前 128 KB 防卡顿；按 `S` 或 `mcode attach` 按需拉取完整附件保存到 `~/Downloads`。
+  - **按需拉取完整正文与附件**：平时每封仅拉前 128 KB 防卡顿；超长邮件按 `L` 一键拉取完整正文，按 `S` 或 `mcode attach` 按需下载全部附件到 `~/Downloads`。
   - **本地瞬搜 + 服务端搜旧信**：`/` 即时搜本地与 FTS5 索引；`Ctrl-s` 发 IMAP `UID SEARCH` 搜几年前的服务器历史邮件。
   - **本地草稿箱防丢**：写信确认页按 `p` 暂存草稿，主界面按 `D` 随时续写或删除。
-- **凭据安全**：配置文件绝不存明文密码，仅写凭据引用：`env:VAR`（默认读 `~/.config/mcode/.env`）、`keychain:service/account`（macOS 钥匙串）、`op://...`（1Password CLI）、`cmd:...`。
+- **凭据安全 & OAuth2**：配置文件绝不存明文密码，仅写凭据引用：`env:VAR`（默认读 `~/.config/mcode/.env`）、`keychain:service/account`（macOS 钥匙串）、`op://...`（1Password CLI）、`cmd:...`；Outlook / Office 365 原生支持 **OAuth2 Device Code Flow**（`auth = "oauth2"` + `mcode account auth <id>`，令牌自动刷新）。
 
 ---
 
@@ -43,7 +43,7 @@
 
 ### 1. 运行环境
 
-- **系统**：优先适配 **macOS**（剪贴板使用 `pbcopy`/`pbpaste`，系统通知使用 `osascript`，浏览器打开使用 `open`，钥匙串使用 `security`）；Linux 可编译运行核心 IMAP/SMTP/TUI 功能。
+- **系统**：原生支持 **macOS / Linux / Windows**（macOS 使用 `pbcopy`/`osascript`/`open`；Linux 自动适配 `wl-copy`/`xclip`/`xsel` + `notify-send` + `xdg-open`；Windows 使用 `clip`/PowerShell Toast/`start`）。
 - **编辑器**：写信/回复/转发与 `mcode config edit` 会调用环境变量 `$VISUAL` 或 `$EDITOR`（默认回退到 `vi`，建议在 shell 配置 `export EDITOR=hx` 或 `vim`）。
 - **网络与代理（按需）**：
   - 默认直连（`[proxy] enabled = false`）。
@@ -62,7 +62,7 @@
 | **Yahoo** | Yahoo 账号安全页 → **Generate app password** 生成应用专用密码 | 需代理时开启 `[proxy]` |
 | **新浪 / 搜狐 / 阿里 / 139** | 各自网页版邮箱设置 → 开启 IMAP/SMTP → 使用授权码或独立客户端密码 | 均内置预设，直连 |
 | **Proton Mail** | 需本机运行官方 [Proton Mail Bridge](https://proton.me/mail/bridge)，使用 Bridge 给出的本地密码 | 自动走 `127.0.0.1:1143/1025` STARTTLS |
-| **Outlook / Hotmail** | 微软已全面关闭普通密码与 App Password 登录 IMAP | 当前版本暂不支持（规划在 OAuth2 里程碑） |
+| **Outlook / Hotmail** | 在账号配置写 `auth = "oauth2"`，运行 `mcode account auth <id>` 按提示打开浏览器输入设备码完成微软 OAuth2 授权 | 令牌自动续期，保存在 `~/.config/mcode/tokens/`（权限 600） |
 | **自建 / 其他企业邮** | 在 `[[account]]` 中手动指定 `host`、`port`、`smtp_host`、`smtp_port` | `proxy` 可单独设 `"none"` 或代理 URL |
 
 ---
@@ -148,7 +148,9 @@ allow_write = false          # 默认只读；设为 true 或 TUI 按 W 开启�
 cache = true                 # SQLite 本地缓存（~/.local/share/mcode/cache.db）
 cache_max_per_account = 300
 cache_days = 60
-idle = true                  # 支持 IDLE 的邮箱启用实时推送
+idle = true                  # 支持 IDLE 的邮箱启用同连接复用实时推送
+mouse = true                 # TUI 鼠标滚轮与点击支持（终端拖选复制按住 Option/Shift）
+append_sent = false          # SMTP 发信后通过 IMAP APPEND 写入已发送箱（自建邮局可开）
 
 [proxy]
 enabled = false                      # 是否启用代理（连 Gmail/Yahoo 需要代理时改为 true）
@@ -165,7 +167,7 @@ id = "g-main"
 email = "alice@gmail.com"
 password = "env:GMAIL_MAIN_APP_PASSWORD"
 groups = ["gmail"]
-# 可选字段：from_name / login / host / port / tls / smtp_host / smtp_port / smtp_tls / proxy ("none"|"on"|"socks5://...")
+# 可选字段：from_name / signature / append_sent / color / auth ("oauth2") / oauth_client_id / oauth_tenant / proxy ("none"|"on"|"socks5://...")
 ```
 
 ---
@@ -218,8 +220,10 @@ mcode account test                    # 并发测试全部账号登录
 mcode account edit <id>               # 编辑配置并跳转到该账号
 mcode account enable|disable <id>     # 启用 / 停用账号
 mcode account rm <id>                 # 删除账号
+mcode account auth <id>               # 为 Outlook / Office 365 等 OAuth2 账号交互授权
 mcode account providers               # 查看内置 13 家服务商 IMAP/SMTP 预设
 
+mcode contacts [关键词]                # 查看本地缓存自动积累的常用联系人
 mcode cache stats|prune|clear         # 查看 / 清理 / 清空本地 SQLite 缓存
 mcode doctor                          # 检查配置、权限、代理与账号登录
 mcode config path|edit|check          # 查看 / 编辑 / 校验配置文件
@@ -235,19 +239,19 @@ mcode completions zsh|fish            # 生成 Shell 补全脚本
 | **导航与窗口** | `h` / `l` / `←` / `→` | 三栏切换焦点：侧栏 ↔ 邮件列表 ↔ 正文 |
 | | `j` / `k` / `↑` / `↓` | 上下移动 / 正文逐行滚动 |
 | | `g` / `G` | 跳到顶部 / 底部（列表底部自动触发加载更早邮件） |
-| | `\` / `z` | 隐藏显示侧栏 / 正文全屏放大与还原 |
-| | `Ctrl-d` / `Ctrl-u` | 正文下翻页 / 上翻页 |
+| | `\` / `z` / `T` | 隐藏显示侧栏 / 正文全屏放大 / 切换会话串（Threading）模式 |
+| | `Ctrl-d` / `Ctrl-u` | 正文下翻页 / 上翻页（亦支持鼠标滚轮与单击切栏/选信） |
 | | `F` | 切换文件夹（收件箱 / 已发送 / 草稿箱 / 垃圾箱 / 废纸篓 / 归档 / 自定义） |
 | **取码与预览** | `Enter` / `c` | 复制验证码（无码时复制验证链接）；多候选按 `Tab` 切换 |
 | | `v` / `V` | 复制 / 浏览器打开验证链接 |
 | | `1`-`9` | 列表焦点：快捷切分组；正文焦点：打开编号链接 `[1]`–`[9]` |
 | | `y` / `o` / `s` | 复制纯文本正文 / 浏览器看 HTML 原文 / 切换原始邮件头 |
-| | `S` | 完整下载当前邮件全部附件到 `~/Downloads` |
-| **写信与草稿** | `m` / `a` / `f` | 写新邮件 / 回复当前邮件 / 转发当前邮件（`$EDITOR`） |
+| | `L` / `S` | 按需拉取超过 128KB 的完整正文 / 下载全部附件到 `~/Downloads` |
+| **写信与草稿** | `m` / `a` / `f` | 写新邮件 / 回复当前邮件 / 转发当前邮件（`$EDITOR`，自动带签名与联系人提示） |
 | | `p`（确认页） / `D` | 暂存到本地草稿箱 / 打开本地草稿箱续写或删除 |
-| **邮件管理** | `W` | 临时开启 / 关闭写权限（或配置 `allow_write = true`） |
-| | `t` / `*` | 切换已读未读 / 标星 `★` |
-| | `d` / `A` / `I` / `M` | 删除到废纸篓 / 归档 / 移回收件箱 / 当前列表全部标已读 |
+| **邮件管理** | `W` / `Space` | 开关写权限 / 勾选或取消勾选当前邮件（`Esc` 清空多选） |
+| | `t` / `*` | 切换已读未读 / 标星 `★`（支持多选批量） |
+| | `d` / `A` / `I` / `M` | 删除到废纸篓 / 归档 / 移回收件箱（均支持多选批量） / 全部标已读 |
 | **搜索与同步** | `/` + `Ctrl-s` | `/` 本地与 FTS5 即时搜；`Ctrl-s` 发 IMAP `SEARCH` 搜服务器旧邮件 |
 | | `下拉到底` / `+` | 加载更早一批邮件 |
 | | `u` / `C` / `w` | 仅未读 / 仅验证码 / 等待新码 |

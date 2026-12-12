@@ -1,4 +1,4 @@
-//! IMAP 写操作、按需完整附件下载与服务端 SEARCH。
+//! IMAP 批量写操作、按需拉取完整正文/附件、APPEND 已发送与服务端 SEARCH。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -14,6 +14,10 @@ use super::sync::FETCH_QUERY;
 use crate::account::Account;
 use crate::mail::{parse::parse_raw, FolderKind, Mail};
 
+fn join_uids(uids: &[u32]) -> String {
+    uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",")
+}
+
 /// 批量标记已读 / 未读
 pub async fn set_seen(acct: &Account, password: &str, folder: &str, uids: &[u32], seen: bool, timeout: Duration) -> Result<()> {
     if uids.is_empty() {
@@ -22,7 +26,7 @@ pub async fn set_seen(acct: &Account, password: &str, folder: &str, uids: &[u32]
     let fut = async {
         let mut session = connect(acct, password).await?;
         session.select(folder).await.with_context(|| format!("SELECT {folder}"))?;
-        let seq = uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+        let seq = join_uids(uids);
         let op = if seen { "+FLAGS.SILENT (\\Seen)" } else { "-FLAGS.SILENT (\\Seen)" };
         let stream = session.uid_store(&seq, op).await.context("UID STORE \\Seen")?;
         let _: Vec<_> = stream.try_collect().await?;
@@ -35,13 +39,17 @@ pub async fn set_seen(acct: &Account, password: &str, folder: &str, uids: &[u32]
     }
 }
 
-/// 标记 / 取消标星（\Flagged）
-pub async fn set_flagged(acct: &Account, password: &str, folder: &str, uid: u32, flagged: bool, timeout: Duration) -> Result<()> {
+/// 批量标记 / 取消标星（\Flagged）
+pub async fn set_flagged_batch(acct: &Account, password: &str, folder: &str, uids: &[u32], flagged: bool, timeout: Duration) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
     let fut = async {
         let mut session = connect(acct, password).await?;
         session.select(folder).await.with_context(|| format!("SELECT {folder}"))?;
+        let seq = join_uids(uids);
         let op = if flagged { "+FLAGS.SILENT (\\Flagged)" } else { "-FLAGS.SILENT (\\Flagged)" };
-        let stream = session.uid_store(uid.to_string(), op).await.context("UID STORE \\Flagged")?;
+        let stream = session.uid_store(&seq, op).await.context("UID STORE \\Flagged")?;
         let _: Vec<_> = stream.try_collect().await?;
         let _ = session.logout().await;
         Ok::<(), anyhow::Error>(())
@@ -52,12 +60,15 @@ pub async fn set_flagged(acct: &Account, password: &str, folder: &str, uid: u32,
     }
 }
 
-/// 移动邮件到目标文件夹（优先 UID MOVE，服务器不支持时回退 COPY + \Deleted + EXPUNGE）
-pub async fn move_mail(acct: &Account, password: &str, folder: &str, uid: u32, dest: &str, timeout: Duration) -> Result<()> {
+/// 批量移动邮件到目标文件夹（优先 UID MOVE，服务器不支持时回退 COPY + \Deleted + EXPUNGE）
+pub async fn move_mails(acct: &Account, password: &str, folder: &str, uids: &[u32], dest: &str, timeout: Duration) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
     let fut = async {
         let mut session = connect(acct, password).await?;
         session.select(folder).await.with_context(|| format!("SELECT {folder}"))?;
-        move_in_session(&mut session, uid, dest).await?;
+        move_in_session(&mut session, &join_uids(uids), dest).await?;
         let _ = session.logout().await;
         Ok::<(), anyhow::Error>(())
     };
@@ -67,14 +78,13 @@ pub async fn move_mail(acct: &Account, password: &str, folder: &str, uid: u32, d
     }
 }
 
-async fn move_in_session(session: &mut ImapSession, uid: u32, dest: &str) -> Result<()> {
-    let uid_s = uid.to_string();
-    if session.uid_mv(&uid_s, dest).await.is_ok() {
+async fn move_in_session(session: &mut ImapSession, uid_set: &str, dest: &str) -> Result<()> {
+    if session.uid_mv(uid_set, dest).await.is_ok() {
         return Ok(());
     }
-    session.uid_copy(&uid_s, dest).await.with_context(|| format!("UID COPY 到 {dest} 失败"))?;
+    session.uid_copy(uid_set, dest).await.with_context(|| format!("UID COPY 到 {dest} 失败"))?;
     {
-        let stream = session.uid_store(&uid_s, "+FLAGS.SILENT (\\Deleted)").await?;
+        let stream = session.uid_store(uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
         let _: Vec<_> = stream.try_collect().await?;
     }
     {
@@ -84,24 +94,27 @@ async fn move_in_session(session: &mut ImapSession, uid: u32, dest: &str) -> Res
     Ok(())
 }
 
-/// 删除邮件：移到废纸篓；如果已在废纸篓或没有废纸篓则彻底删除
-pub async fn delete_mail(
+/// 批量删除邮件：移到废纸篓；如果已在废纸篓或没有废纸篓则彻底删除
+pub async fn delete_mails(
     acct: &Account,
     password: &str,
     folder: &str,
-    uid: u32,
+    uids: &[u32],
     trash_folder: Option<&str>,
     timeout: Duration,
 ) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
     let fut = async {
         let mut session = connect(acct, password).await?;
         session.select(folder).await.with_context(|| format!("SELECT {folder}"))?;
+        let seq = join_uids(uids);
         if let Some(trash) = trash_folder.filter(|t| !t.eq_ignore_ascii_case(folder)) {
-            move_in_session(&mut session, uid, trash).await?;
+            move_in_session(&mut session, &seq, trash).await?;
         } else {
-            let uid_s = uid.to_string();
             {
-                let stream = session.uid_store(&uid_s, "+FLAGS.SILENT (\\Deleted)").await?;
+                let stream = session.uid_store(&seq, "+FLAGS.SILENT (\\Deleted)").await?;
                 let _: Vec<_> = stream.try_collect().await?;
             }
             {
@@ -115,6 +128,74 @@ pub async fn delete_mail(
     match tokio::time::timeout(timeout, fut).await {
         Ok(r) => r,
         Err(_) => bail!("删除邮件超时"),
+    }
+}
+
+/// 将已发送邮件通过 IMAP APPEND 写入服务器「已发送」文件夹（用于不会自动存 Sent 的自建/企业邮局）
+pub async fn append_to_sent(
+    acct: &Account,
+    password: &str,
+    sent_folder: Option<&str>,
+    raw_mime: &[u8],
+    timeout: Duration,
+) -> Result<String> {
+    let fut = async {
+        let mut session = connect(acct, password).await?;
+        let target = match sent_folder {
+            Some(f) if !f.is_empty() => f.to_string(),
+            _ => {
+                let folders = super::sync::list_all_folders(&mut session, acct).await.unwrap_or_default();
+                folders
+                    .into_iter()
+                    .find(|f| f.kind == FolderKind::Sent)
+                    .map(|f| f.raw_name)
+                    .unwrap_or_else(|| "Sent".to_string())
+            }
+        };
+        session
+            .append(&target, Some("(\\Seen)"), None, raw_mime)
+            .await
+            .with_context(|| format!("IMAP APPEND 到 {target} 失败"))?;
+        let _ = session.logout().await;
+        Ok::<String, anyhow::Error>(target)
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(r) => r,
+        Err(_) => bail!("写入已发送箱超时"),
+    }
+}
+
+/// 按需拉取单封完整邮件（不限 128KB，解除 truncated 截断标记）
+pub async fn fetch_full_mail(
+    acct: &Account,
+    password: &str,
+    folder: &str,
+    kind: FolderKind,
+    uid: u32,
+    timeout: Duration,
+) -> Result<Mail> {
+    let fut = async {
+        let mut session = connect(acct, password).await?;
+        let mb = session.examine(folder).await.with_context(|| format!("EXAMINE {folder}"))?;
+        let uidvalidity = mb.uid_validity.unwrap_or(0);
+        let stream = session
+            .uid_fetch(uid.to_string(), "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+            .await
+            .context("拉取完整邮件失败")?;
+        let fetches: Vec<_> = stream.try_collect().await?;
+        let _ = session.logout().await;
+        let f = fetches.first().ok_or_else(|| anyhow::anyhow!("服务器未返回邮件（UID {uid}）"))?;
+        let raw = f.body().ok_or_else(|| anyhow::anyhow!("邮件正文为空（UID {uid}）"))?;
+        let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
+        let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+        let date = f.internal_date().map(|d| d.with_timezone(&Local));
+        let mut mail = parse_raw(&acct.id, kind, folder, uid, uidvalidity, unread, flagged, date, raw);
+        mail.truncated = false;
+        Ok::<Mail, anyhow::Error>(mail)
+    };
+    match tokio::time::timeout(timeout.max(Duration::from_secs(60)), fut).await {
+        Ok(r) => r,
+        Err(_) => bail!("拉取完整正文超时"),
     }
 }
 
@@ -183,7 +264,6 @@ pub async fn server_search(
         let uid_set = match session.uid_search(imap_criteria).await {
             Ok(s) => s,
             Err(_) if imap_criteria.starts_with("CHARSET UTF-8 ") => {
-                // 部分老服务器不支持 CHARSET UTF-8，回退裸 SEARCH
                 let stripped = imap_criteria.trim_start_matches("CHARSET UTF-8 ");
                 session.uid_search(stripped).await.context("IMAP UID SEARCH 失败")?
             }
@@ -199,7 +279,7 @@ pub async fn server_search(
         uids.sort_unstable();
         let take_start = uids.len().saturating_sub(limit);
         let picked = &uids[take_start..];
-        let seq = picked.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",");
+        let seq = join_uids(picked);
 
         let stream = session.uid_fetch(&seq, FETCH_QUERY).await.context("UID FETCH 搜索结果失败")?;
         let fetches: Vec<_> = stream.try_collect().await?;

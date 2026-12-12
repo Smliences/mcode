@@ -84,6 +84,9 @@ impl CacheDb {
                 service       TEXT,
                 codes_json    TEXT NOT NULL,
                 vlink_json    TEXT,
+                in_reply_to   TEXT,
+                references_json TEXT NOT NULL DEFAULT '[]',
+                truncated     INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(account, folder_raw, uid)
             );
 
@@ -143,6 +146,10 @@ impl CacheDb {
             );
             "#,
         )?;
+        // 兼容老版本 cache.db 的增量列迁移
+        let _ = conn.execute("ALTER TABLE mails ADD COLUMN in_reply_to TEXT", []);
+        let _ = conn.execute("ALTER TABLE mails ADD COLUMN references_json TEXT NOT NULL DEFAULT '[]'", []);
+        let _ = conn.execute("ALTER TABLE mails ADD COLUMN truncated INTEGER NOT NULL DEFAULT 0", []);
         Ok(CacheDb { path: path.to_path_buf(), conn: Mutex::new(conn) })
     }
 
@@ -151,7 +158,7 @@ impl CacheDb {
         if mails.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -160,8 +167,9 @@ impl CacheDb {
                     account, folder_raw, folder_kind, uid, uidvalidity, message_id,
                     date_ts, from_name, from_email, to_json, subject, body,
                     raw_html, raw_headers, links_json, att_json,
-                    unread, flagged, service, codes_json, vlink_json
-                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
+                    unread, flagged, service, codes_json, vlink_json,
+                    in_reply_to, references_json, truncated
+                ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)
                 ON CONFLICT(account, folder_raw, uid) DO UPDATE SET
                     folder_kind = excluded.folder_kind,
                     uidvalidity = excluded.uidvalidity,
@@ -171,13 +179,16 @@ impl CacheDb {
                     body        = CASE WHEN length(excluded.body) > 0 THEN excluded.body ELSE mails.body END,
                     raw_html    = COALESCE(excluded.raw_html, mails.raw_html),
                     codes_json  = excluded.codes_json,
-                    vlink_json  = excluded.vlink_json
+                    vlink_json  = excluded.vlink_json,
+                    in_reply_to = COALESCE(excluded.in_reply_to, mails.in_reply_to),
+                    references_json = CASE WHEN excluded.references_json != '[]' THEN excluded.references_json ELSE mails.references_json END,
+                    truncated   = CASE WHEN excluded.truncated = 0 THEN 0 ELSE mails.truncated END
                 "#,
             )?;
             for m in mails {
-                // 缓存正文限制在 64KB，避免巨大邮件把 cache.db 撑大
-                let body_trim: String = m.body.chars().take(65536).collect();
-                let html_trim = m.raw_html.as_ref().map(|h| h.chars().take(131072).collect::<String>());
+                // 缓存正文限制在 128KB，全量拉取的邮件也保留足够正文，避免巨大邮件把 cache.db 撑大
+                let body_trim: String = m.body.chars().take(131072).collect();
+                let html_trim = m.raw_html.as_ref().map(|h| h.chars().take(262144).collect::<String>());
                 stmt.execute(params![
                     m.account,
                     m.folder_raw,
@@ -200,6 +211,9 @@ impl CacheDb {
                     m.service,
                     serde_json::to_string(&m.codes)?,
                     m.verify_link.as_ref().map(serde_json::to_string).transpose()?,
+                    m.in_reply_to,
+                    serde_json::to_string(&m.references)?,
+                    m.truncated as i32,
                 ])?;
             }
         }
@@ -209,13 +223,14 @@ impl CacheDb {
 
     /// 加载指定账号的缓存邮件（用于 TUI 秒开；folder_filter 为 None 时加载 INBOX + Spam）
     pub fn load_mails(&self, account: &str, folder_filter: Option<&str>, limit: usize) -> Result<Vec<Mail>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         if let Some(fraw) = folder_filter {
             let mut stmt = conn.prepare(
                 "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
                         from_name, from_email, to_json, subject, body, raw_html, raw_headers,
-                        links_json, att_json, unread, flagged, service, codes_json, vlink_json
+                        links_json, att_json, unread, flagged, service, codes_json, vlink_json,
+                        in_reply_to, references_json, truncated
                  FROM mails WHERE account = ?1 AND folder_raw = ?2
                  ORDER BY date_ts DESC LIMIT ?3",
             )?;
@@ -229,7 +244,8 @@ impl CacheDb {
             let mut stmt = conn.prepare(
                 "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
                         from_name, from_email, to_json, subject, body, raw_html, raw_headers,
-                        links_json, att_json, unread, flagged, service, codes_json, vlink_json
+                        links_json, att_json, unread, flagged, service, codes_json, vlink_json,
+                        in_reply_to, references_json, truncated
                  FROM mails WHERE account = ?1 AND folder_kind IN ('inbox','spam')
                  ORDER BY date_ts DESC LIMIT ?2",
             )?;
@@ -249,12 +265,13 @@ impl CacheDb {
         if q.is_empty() || accounts.is_empty() {
             return Ok(vec![]);
         }
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let placeholders = (0..accounts.len()).map(|i| format!("?{}", i + 2)).collect::<Vec<_>>().join(",");
         let sql = format!(
             "SELECT m.account, m.folder_raw, m.folder_kind, m.uid, m.uidvalidity, m.message_id, m.date_ts,
                     m.from_name, m.from_email, m.to_json, m.subject, m.body, m.raw_html, m.raw_headers,
-                    m.links_json, m.att_json, m.unread, m.flagged, m.service, m.codes_json, m.vlink_json
+                    m.links_json, m.att_json, m.unread, m.flagged, m.service, m.codes_json, m.vlink_json,
+                    m.in_reply_to, m.references_json, m.truncated
              FROM mails_fts f JOIN mails m ON m.rowid_id = f.rowid
              WHERE mails_fts MATCH ?1 AND m.account IN ({placeholders})
              ORDER BY m.date_ts DESC LIMIT ?{}",
@@ -273,7 +290,7 @@ impl CacheDb {
 
     /// 更新同步游标
     pub fn save_sync_state(&self, account: &str, folder_raw: &str, st: &SyncStateRow) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "INSERT INTO sync_state (account, folder_raw, uidvalidity, min_seq, max_uid, exists_count, updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7)
@@ -289,7 +306,7 @@ impl CacheDb {
     }
 
     pub fn load_sync_states(&self, account: &str) -> Result<HashMap<String, SyncStateRow>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT folder_raw, uidvalidity, min_seq, max_uid, exists_count FROM sync_state WHERE account = ?1")?;
         let mut out = HashMap::new();
         let rows = stmt.query_map(params![account], |r| {
@@ -311,7 +328,7 @@ impl CacheDb {
 
     /// 清空某文件夹的旧缓存（当 UIDVALIDITY 变化时）
     pub fn clear_folder(&self, account: &str, folder_raw: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2", params![account, folder_raw])?;
         conn.execute("DELETE FROM sync_state WHERE account = ?1 AND folder_raw = ?2", params![account, folder_raw])?;
         Ok(())
@@ -319,7 +336,7 @@ impl CacheDb {
 
     /// 更新缓存中单封或多封邮件的已读/标星标志
     pub fn update_flags(&self, account: &str, folder_raw: &str, uid: u32, unread: Option<bool>, flagged: Option<bool>) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(u) = unread {
             conn.execute(
                 "UPDATE mails SET unread = ?1 WHERE account = ?2 AND folder_raw = ?3 AND uid = ?4",
@@ -337,7 +354,7 @@ impl CacheDb {
 
     /// 从缓存移除已删除/已移走的邮件
     pub fn delete_cached_mail(&self, account: &str, folder_raw: &str, uid: u32) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute(
             "DELETE FROM mails WHERE account = ?1 AND folder_raw = ?2 AND uid = ?3",
             params![account, folder_raw, uid],
@@ -347,7 +364,7 @@ impl CacheDb {
 
     /// 缓存文件夹列表
     pub fn save_folders(&self, account: &str, folders: &[FolderInfo]) -> Result<()> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM folders WHERE account = ?1", params![account])?;
         {
@@ -361,7 +378,7 @@ impl CacheDb {
     }
 
     pub fn load_folders(&self, account: &str) -> Result<Vec<FolderInfo>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare("SELECT raw_name, display_name, kind FROM folders WHERE account = ?1")?;
         let rows = stmt.query_map(params![account], |r| {
             Ok(FolderInfo {
@@ -375,7 +392,7 @@ impl CacheDb {
 
     /// 本地草稿箱 CRUD
     pub fn save_draft(&self, id: Option<i64>, account: &str, mail: &OutgoingMail) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let now = Local::now().timestamp();
         let att: Vec<String> = mail.attachments.iter().map(|p| p.display().to_string()).collect();
         if let Some(existing_id) = id {
@@ -416,7 +433,7 @@ impl CacheDb {
     }
 
     pub fn list_drafts(&self) -> Result<Vec<SavedDraft>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn.prepare(
             "SELECT id, account, to_json, cc_json, bcc_json, subject, body, att_json, in_reply_to, updated_at
              FROM drafts ORDER BY updated_at DESC",
@@ -447,14 +464,14 @@ impl CacheDb {
     }
 
     pub fn delete_draft(&self, id: i64) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("DELETE FROM drafts WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     /// 清理过期和超出配额的缓存邮件
     pub fn prune(&self, max_per_account: usize, max_days: i64) -> Result<usize> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed = 0usize;
         if max_days > 0 {
             let cutoff = (Local::now() - chrono::Duration::days(max_days)).timestamp();
@@ -477,13 +494,68 @@ impl CacheDb {
     }
 
     pub fn clear_all(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute_batch("DELETE FROM mails; DELETE FROM sync_state; DELETE FROM folders; VACUUM;")?;
         Ok(())
     }
 
+    /// 提取历史收发件人作为联系人补全列表（按出现频率与最近时间排序）
+    pub fn list_known_contacts(&self, query: Option<&str>, limit: usize) -> Result<Vec<(String, Option<String>, usize)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut counts: HashMap<String, (Option<String>, usize, i64)> = HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT from_email, from_name, to_json, date_ts FROM mails ORDER BY date_ts DESC LIMIT 2000")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                let (from_email, from_name, to_json, ts) = row;
+                let mut add = |email: String, name: Option<String>| {
+                    let key = email.trim().to_ascii_lowercase();
+                    if !key.contains('@') || key.contains("noreply") || key.contains("no-reply") {
+                        return;
+                    }
+                    counts
+                        .entry(key)
+                        .and_modify(|e| {
+                            if e.0.is_none() && name.is_some() {
+                                e.0 = name.clone();
+                            }
+                            e.1 += 1;
+                            if ts > e.2 {
+                                e.2 = ts;
+                            }
+                        })
+                        .or_insert((name, 1, ts));
+                };
+                add(from_email, from_name);
+                if let Ok(tos) = serde_json::from_str::<Vec<Address>>(&to_json) {
+                    for a in tos {
+                        add(a.email, a.name);
+                    }
+                }
+            }
+        }
+        let q_low = query.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let mut list: Vec<(String, Option<String>, usize, i64)> = counts
+            .into_iter()
+            .filter(|(email, (name, _, _))| match &q_low {
+                None => true,
+                Some(q) => email.contains(q) || name.as_deref().unwrap_or("").to_ascii_lowercase().contains(q),
+            })
+            .map(|(email, (name, cnt, ts))| (email, name, cnt, ts))
+            .collect();
+        list.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.3.cmp(&a.3)));
+        Ok(list.into_iter().take(limit).map(|(e, n, c, _)| (e, n, c)).collect())
+    }
+
     pub fn stats(&self) -> Result<CacheStats> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let total_mails: i64 = conn.query_row("SELECT COUNT(*) FROM mails", [], |r| r.get(0)).optional()?.unwrap_or(0);
         let drafts: i64 = conn.query_row("SELECT COUNT(*) FROM drafts", [], |r| r.get(0)).optional()?.unwrap_or(0);
         let mut stmt = conn.prepare("SELECT account, COUNT(*) FROM mails GROUP BY account ORDER BY COUNT(*) DESC")?;
@@ -511,6 +583,10 @@ fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
     let codes: Vec<Scored<String>> = serde_json::from_str(&r.get::<_, String>(19)?).unwrap_or_default();
     let vlink_s: Option<String> = r.get(20)?;
     let verify_link: Option<Scored<Link>> = vlink_s.and_then(|s| serde_json::from_str(&s).ok());
+    let in_reply_to: Option<String> = r.get(21).unwrap_or(None);
+    let refs_s: String = r.get(22).unwrap_or_else(|_| "[]".into());
+    let references: Vec<String> = serde_json::from_str(&refs_s).unwrap_or_default();
+    let truncated: bool = r.get::<_, i32>(23).unwrap_or(0) != 0;
     Ok(Mail {
         account: r.get(0)?,
         folder_raw: r.get(1)?,
@@ -518,11 +594,14 @@ fn row_to_mail(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
         uid: r.get(3)?,
         uidvalidity: r.get(4)?,
         message_id: r.get(5)?,
+        in_reply_to,
+        references,
         date,
         from: Address { name: r.get(7)?, email: r.get(8)? },
         to,
         subject: r.get(10)?,
         body: r.get(11)?,
+        truncated,
         emphasis: vec![],
         raw_html: r.get(12)?,
         raw_headers: r.get(13)?,

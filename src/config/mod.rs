@@ -32,6 +32,8 @@ cache = true                 # SQLite 本地缓存与 FTS5 搜索（~/.local/sha
 cache_max_per_account = 300  # 每个账号缓存最多保留 N 封
 cache_days = 60              # 缓存自动清理超过 N 天的邮件
 idle = true                  # 支持 IDLE 的邮箱（Gmail/QQ）启用实时推送
+mouse = true                 # TUI 鼠标滚轮与点击支持（终端拖选复制时按住 Option/Shift）
+append_sent = false          # SMTP 发信后通过 IMAP APPEND 写入已发送箱（自建邮局可开）
 
 [proxy]
 enabled = false                      # 是否启用代理（国内直连 Gmail/Yahoo/Outlook 不通时改为 true）
@@ -64,6 +66,8 @@ pub struct Config {
     pub cache_max_per_account: usize,
     pub cache_days: i64,
     pub idle: bool,
+    pub mouse: bool,
+    pub append_sent: bool,
     pub proxy: ProxyCfg,
     #[serde(rename = "account")]
     pub accounts: Vec<AccountCfg>,
@@ -89,6 +93,8 @@ impl Default for Config {
             cache_max_per_account: 300,
             cache_days: 60,
             idle: true,
+            mouse: true,
+            append_sent: false,
             proxy: ProxyCfg::default(),
             accounts: vec![],
         }
@@ -114,6 +120,7 @@ pub struct AccountCfg {
     pub id: String,
     pub email: String,
     pub provider: Option<String>,
+    #[serde(default)]
     pub password: String,
     #[serde(default)]
     pub groups: Vec<String>,
@@ -130,6 +137,11 @@ pub struct AccountCfg {
     pub imap_id: Option<bool>,
     pub folders: Option<Vec<String>>,
     pub color: Option<String>,
+    pub signature: Option<String>,
+    pub append_sent: Option<bool>,
+    pub auth: Option<String>,
+    pub oauth_client_id: Option<String>,
+    pub oauth_tenant: Option<String>,
 }
 
 pub fn expand_tilde(p: &str) -> PathBuf {
@@ -156,13 +168,18 @@ pub fn state_dir() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".local/state/mcode")
 }
 
-/// 文件权限设为 600
+/// 文件权限设为 600（Unix 生效，非 Unix 静默跳过）
+#[cfg(unix)]
 pub fn chmod600(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
 
+#[cfg(not(unix))]
+pub fn chmod600(_path: &Path) {}
+
 /// 权限比 600 宽时返回提示
+#[cfg(unix)]
 pub fn perm_warning(path: &Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).ok()?;
@@ -172,6 +189,11 @@ pub fn perm_warning(path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+#[cfg(not(unix))]
+pub fn perm_warning(_path: &Path) -> Option<String> {
+    None
 }
 
 /// 写出默认配置（不存在时）。返回是否新建。
@@ -213,7 +235,16 @@ pub fn validate(cfg: &Config) -> Result<()> {
         if !a.email.contains('@') {
             bail!("账号 {} 的 email 无效：{}", a.id, a.email);
         }
-        crate::secret::SecretRef::parse(&a.password).with_context(|| format!("账号 {} 的 password", a.id))?;
+        let is_oauth = a.auth.as_deref().map(|s| s.eq_ignore_ascii_case("oauth2")).unwrap_or(false)
+            || a.password.trim().eq_ignore_ascii_case("oauth2");
+        if let Some(auth) = &a.auth {
+            if !auth.eq_ignore_ascii_case("password") && !auth.eq_ignore_ascii_case("oauth2") {
+                bail!("账号 {} 的 auth 只能是 password 或 oauth2", a.id);
+            }
+        }
+        if !is_oauth {
+            crate::secret::SecretRef::parse(&a.password).with_context(|| format!("账号 {} 的 password", a.id))?;
+        }
         if let Some(t) = &a.tls {
             if crate::account::provider::Tls::parse(t).is_none() {
                 bail!("账号 {} 的 tls 只能是 implicit / starttls / none", a.id);

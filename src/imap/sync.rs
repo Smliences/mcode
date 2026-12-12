@@ -13,7 +13,8 @@ use crate::account::Account;
 use crate::mail::{decode_imap_utf7, parse::parse_raw, FolderInfo, FolderKind, Mail};
 use crate::store::SyncStateRow;
 
-/// 单封邮件最多拉取前 128KB（含完整邮件头与正文，不被大附件拖慢超时）
+/// 单封邮件列表拉取截断上限（128KB，含完整邮件头与正文，不被大附件拖慢超时）
+pub const PARTIAL_FETCH_LIMIT: usize = 131_072;
 pub(crate) const FETCH_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[]<0.131072>)";
 const JUNK_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -268,7 +269,7 @@ fn build_targets(acct: &Account, opts: &FetchOptions, folders: &[FolderInfo]) ->
     out
 }
 
-async fn fetch_folder(
+pub(crate) async fn fetch_folder(
     session: &mut ImapSession,
     account_id: &str,
     target: &FolderTarget,
