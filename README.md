@@ -151,6 +151,7 @@ cache_days = 60
 idle = true                  # 支持 IDLE 的邮箱启用同连接复用实时推送
 mouse = true                 # TUI 鼠标滚轮与点击支持（终端拖选复制按住 Option/Shift）
 append_sent = false          # SMTP 发信后通过 IMAP APPEND 写入已发送箱（自建邮局可开）
+theme = "islands-light"      # TUI 主题：islands-light（Winc 浅色三浮岛）/ islands-dark / terminal（TUI 内按 K 实时切换）
 
 [proxy]
 enabled = false                      # 是否启用代理（连 Gmail/Yahoo 需要代理时改为 true）
@@ -239,7 +240,7 @@ mcode completions zsh|fish            # 生成 Shell 补全脚本
 | **导航与窗口** | `h` / `l` / `←` / `→` | 三栏切换焦点：侧栏 ↔ 邮件列表 ↔ 正文 |
 | | `j` / `k` / `↑` / `↓` | 上下移动 / 正文逐行滚动 |
 | | `g` / `G` | 跳到顶部 / 底部（列表底部自动触发加载更早邮件） |
-| | `\` / `z` / `T` | 隐藏显示侧栏 / 正文全屏放大 / 切换会话串（Threading）模式 |
+| | `\` / `z` / `T` / `K` | 隐藏左岛 / 正文全屏 / 会话串视图 / 切换三浮岛主题（浅/深/原生） |
 | | `Ctrl-d` / `Ctrl-u` | 正文下翻页 / 上翻页（亦支持鼠标滚轮与单击切栏/选信） |
 | | `F` | 切换文件夹（收件箱 / 已发送 / 草稿箱 / 垃圾箱 / 废纸篓 / 归档 / 自定义） |
 | **取码与预览** | `Enter` / `c` | 复制验证码（无码时复制验证链接）；多候选按 `Tab` 切换 |

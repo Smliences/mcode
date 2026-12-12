@@ -34,6 +34,7 @@ cache_days = 60              # 缓存自动清理超过 N 天的邮件
 idle = true                  # 支持 IDLE 的邮箱（Gmail/QQ）启用实时推送
 mouse = true                 # TUI 鼠标滚轮与点击支持（终端拖选复制时按住 Option/Shift）
 append_sent = false          # SMTP 发信后通过 IMAP APPEND 写入已发送箱（自建邮局可开）
+theme = "islands-light"      # TUI 主题：islands-light（Winc 浅色三浮岛）/ islands-dark / terminal（TUI 内按 K 实时切换）
 
 [proxy]
 enabled = false                      # 是否启用代理（国内直连 Gmail/Yahoo/Outlook 不通时改为 true）
@@ -68,6 +69,7 @@ pub struct Config {
     pub idle: bool,
     pub mouse: bool,
     pub append_sent: bool,
+    pub theme: String,
     pub proxy: ProxyCfg,
     #[serde(rename = "account")]
     pub accounts: Vec<AccountCfg>,
@@ -95,6 +97,7 @@ impl Default for Config {
             idle: true,
             mouse: true,
             append_sent: false,
+            theme: "islands-light".into(),
             proxy: ProxyCfg::default(),
             accounts: vec![],
         }

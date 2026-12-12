@@ -253,6 +253,11 @@ impl App {
                 self.mark_visible_dirty();
                 self.set_toast(if self.threaded { "视图：会话串模式" } else { "视图：时间平铺模式" });
             }
+            KeyCode::Char('K') => {
+                self.theme = self.theme.next();
+                self.preview_cache = None;
+                self.set_toast(format!("主题：{}", self.theme.label()));
+            }
             KeyCode::Char('r') => {
                 self.set_toast("正在增量刷新...");
                 self.trigger_sync(false);

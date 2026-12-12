@@ -11,6 +11,7 @@ use ratatui::text::Line;
 use ratatui::widgets::ListState;
 use tokio::sync::mpsc;
 
+use super::theme::ThemeMode;
 use crate::account::{all_groups, Account};
 use crate::cli::FilterArgs;
 use crate::config::Config;
@@ -112,6 +113,7 @@ pub struct PreviewCacheKey {
     pub flagged: bool,
     pub truncated: bool,
     pub body_len: usize,
+    pub theme: ThemeMode,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +140,7 @@ pub struct App {
     pub sidebar_state: ListState,
     pub show_sidebar: bool,
     pub focus: Focus,
+    pub theme: ThemeMode,
     pub pane_areas: PaneAreas,
 
     pub mails_by_account: HashMap<String, Vec<Mail>>,
@@ -267,6 +270,7 @@ impl App {
         }
 
         let write_enabled = cfg.allow_write;
+        let theme = ThemeMode::parse(&cfg.theme);
         let mut app = App {
             cfg,
             accounts,
@@ -277,6 +281,7 @@ impl App {
             sidebar_state: ListState::default(),
             show_sidebar: true,
             focus: Focus::List,
+            theme,
             pane_areas: PaneAreas::default(),
             mails_by_account,
             max_uids,
