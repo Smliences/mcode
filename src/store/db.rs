@@ -703,4 +703,94 @@ mod tests {
         let _ = std::fs::remove_file(p.with_extension("db-wal"));
         let _ = std::fs::remove_file(p.with_extension("db-shm"));
     }
+
+    /// 独立临时库：每个测试用不同文件名，避免并行执行时互相踩库
+    fn temp_db(tag: &str) -> (CacheDb, std::path::PathBuf) {
+        let p = std::env::temp_dir().join(format!("mcode-db-{}-{}.db", std::process::id(), tag));
+        let _ = std::fs::remove_file(&p);
+        let db = CacheDb::open(&p).unwrap();
+        (db, p)
+    }
+
+    fn cleanup(p: &std::path::Path) {
+        let _ = std::fs::remove_file(p);
+        let _ = std::fs::remove_file(p.with_extension("db-wal"));
+        let _ = std::fs::remove_file(p.with_extension("db-shm"));
+    }
+
+    fn mk_mail(account: &str, kind: FolderKind, folder: &str, uid: u32, subject: &str, ts: i64) -> Mail {
+        let raw = format!("From: a@x.com\r\nTo: u@x.com\r\nSubject: {subject}\r\n\r\nbody {uid}");
+        let date = chrono::Local.timestamp_opt(1_700_000_000 + ts, 0).single();
+        parse_raw(account, kind, folder, uid, 7, true, false, date, raw.as_bytes())
+    }
+
+    /// 删除必须精确命中 (account, folder_raw, uid) 三元组，不能误伤同账号其他文件夹或其他账号
+    #[test]
+    fn delete_cached_mail_only_touches_target_row() {
+        let (db, p) = temp_db("delete-scope");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "inbox-1", 1),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "inbox-2", 2),
+            mk_mail("qq", FolderKind::Sent, "Sent", 1, "sent-1", 3),
+            mk_mail("g-95", FolderKind::Inbox, "INBOX", 1, "other-account", 4),
+        ])
+        .unwrap();
+
+        db.delete_cached_mail("qq", "INBOX", 1).unwrap();
+
+        let qq_inbox = db.load_mails("qq", Some("INBOX"), 100).unwrap();
+        assert_eq!(qq_inbox.len(), 1, "INBOX 应只剩 uid=2");
+        assert_eq!(qq_inbox[0].uid, 2);
+        let qq_sent = db.load_mails("qq", Some("Sent"), 100).unwrap();
+        assert_eq!(qq_sent.len(), 1, "Sent 文件夹不应被波及");
+        assert_eq!(qq_sent[0].uid, 1);
+        let other = db.load_mails("g-95", Some("INBOX"), 100).unwrap();
+        assert_eq!(other.len(), 1, "其他账号不应被波及");
+        let qq_all = db.load_mails("qq", None, 100).unwrap();
+        assert!(qq_all.iter().all(|m| !(m.folder_raw == "INBOX" && m.uid == 1)), "已删除的 uid 不应残留");
+        cleanup(&p);
+    }
+
+    /// 更新标志同样按三元组隔离；unread / flagged 互不覆盖
+    #[test]
+    fn update_flags_isolated_by_account_and_folder() {
+        let (db, p) = temp_db("flags-scope");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "target", 1),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "same-folder", 2),
+            mk_mail("qq", FolderKind::Sent, "Sent", 1, "other-folder", 3),
+        ])
+        .unwrap();
+        db.update_flags("qq", "INBOX", 1, None, Some(true)).unwrap();
+
+        db.update_flags("qq", "INBOX", 1, Some(false), None).unwrap();
+        let inbox = db.load_mails("qq", Some("INBOX"), 100).unwrap();
+        let target = inbox.iter().find(|m| m.uid == 1).unwrap();
+        let sibling = inbox.iter().find(|m| m.uid == 2).unwrap();
+        assert!(!target.unread, "目标行应标为已读");
+        assert!(target.flagged, "只改 unread 时 flagged 应保持原值");
+        assert!(sibling.unread, "同文件夹其他行不应变化");
+
+        let sent = db.load_mails("qq", Some("Sent"), 100).unwrap();
+        assert!(sent[0].unread && !sent[0].flagged, "其他文件夹不应被波及");
+        cleanup(&p);
+    }
+
+    /// 缓存加载按时间倒序并遵守 limit
+    #[test]
+    fn load_mails_orders_newest_first_and_respects_limit() {
+        let (db, p) = temp_db("order-limit");
+        db.upsert_mails(&[
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 1, "oldest", 0),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 2, "newest", 200),
+            mk_mail("qq", FolderKind::Inbox, "INBOX", 3, "middle", 100),
+        ])
+        .unwrap();
+
+        let top2 = db.load_mails("qq", Some("INBOX"), 2).unwrap();
+        assert_eq!(top2.len(), 2);
+        assert_eq!(top2[0].subject, "newest");
+        assert_eq!(top2[1].subject, "middle");
+        cleanup(&p);
+    }
 }
