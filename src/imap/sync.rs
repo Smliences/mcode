@@ -14,6 +14,20 @@ use crate::account::Account;
 use crate::mail::{decode_imap_utf7, parse::parse_raw, FolderInfo, FolderKind, Mail};
 use crate::store::SyncStateRow;
 
+/// 单遍提取 `(unread, flagged)`，避免对每封邮件的 FLAGS 集合扫描两次。
+pub(crate) fn extract_flags<'a>(flags: impl Iterator<Item = Flag<'a>>) -> (bool, bool) {
+    let mut seen = false;
+    let mut flagged = false;
+    for fl in flags {
+        match fl {
+            Flag::Seen => seen = true,
+            Flag::Flagged => flagged = true,
+            _ => {}
+        }
+    }
+    (!seen, flagged)
+}
+
 /// 单封邮件列表拉取截断上限（128KB，含完整邮件头与正文，不被大附件拖慢超时）
 pub const PARTIAL_FETCH_LIMIT: usize = 131_072;
 pub(crate) const FETCH_QUERY: &str = "(UID FLAGS INTERNALDATE BODY.PEEK[]<0.131072>)";
@@ -337,8 +351,7 @@ pub(crate) async fn fetch_folder(
                     max_uid = uid;
                 }
                 if let Some(raw) = f.body() {
-                    let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                    let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+                    let (unread, flagged) = extract_flags(f.flags());
                     let date = f.internal_date().map(|d| d.with_timezone(&Local));
                     raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
                 }
@@ -360,8 +373,7 @@ pub(crate) async fn fetch_folder(
                 max_uid = uid;
             }
             if let Some(raw) = f.body() {
-                let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+                let (unread, flagged) = extract_flags(f.flags());
                 let date = f.internal_date().map(|d| d.with_timezone(&Local));
                 raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
             }
@@ -375,40 +387,46 @@ pub(crate) async fn fetch_folder(
         let no_new_mail = uid_next.is_some_and(|n| n <= st.max_uid.saturating_add(1)) && exists <= st.exists_count;
         if !no_new_mail {
             let seq = format!("{}:*", st.max_uid.saturating_add(1));
-            if let Ok(stream) = session.uid_fetch(&seq, FETCH_QUERY).await {
-                if let Ok(fetches) = stream.try_collect::<Vec<_>>().await {
-                    for f in fetches {
-                        let uid = f.uid.unwrap_or(0);
-                        if uid <= st.max_uid {
-                            continue;
-                        }
-                        if uid > max_uid {
-                            max_uid = uid;
-                        }
-                        if let Some(raw) = f.body() {
-                            let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                            let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
-                            let date = f.internal_date().map(|d| d.with_timezone(&Local));
-                            raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
+            match session.uid_fetch(&seq, FETCH_QUERY).await {
+                Ok(stream) => match stream.try_collect::<Vec<_>>().await {
+                    Ok(fetches) => {
+                        for f in fetches {
+                            let uid = f.uid.unwrap_or(0);
+                            if uid <= st.max_uid {
+                                continue;
+                            }
+                            if uid > max_uid {
+                                max_uid = uid;
+                            }
+                            if let Some(raw) = f.body() {
+                                let (unread, flagged) = extract_flags(f.flags());
+                                let date = f.internal_date().map(|d| d.with_timezone(&Local));
+                                raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
+                            }
                         }
                     }
-                }
+                    Err(e) => tracing::warn!(account = %account_id, folder = %target.raw_name, err = %e, "增量 UID FETCH 读取失败"),
+                },
+                Err(e) => tracing::warn!(account = %account_id, folder = %target.raw_name, err = %e, "增量 UID FETCH 失败"),
             }
         }
 
         // 2) 轻量同步最近 target.limit 封的 FLAGS（几百字节）
         let flag_start = exists.saturating_sub(target.limit).saturating_add(1).max(1);
         let flag_seq = format!("{flag_start}:{exists}");
-        if let Ok(stream) = session.fetch(&flag_seq, "(UID FLAGS)").await {
-            if let Ok(fetches) = stream.try_collect::<Vec<_>>().await {
-                for f in fetches {
-                    if let Some(uid) = f.uid {
-                        let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                        let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
-                        flag_updates.push((target.raw_name.clone(), uid, unread, flagged));
+        match session.fetch(&flag_seq, "(UID FLAGS)").await {
+            Ok(stream) => match stream.try_collect::<Vec<_>>().await {
+                Ok(fetches) => {
+                    for f in fetches {
+                        if let Some(uid) = f.uid {
+                            let (unread, flagged) = extract_flags(f.flags());
+                            flag_updates.push((target.raw_name.clone(), uid, unread, flagged));
+                        }
                     }
                 }
-            }
+                Err(e) => tracing::warn!(account = %account_id, folder = %target.raw_name, err = %e, "增量 FLAGS 读取失败"),
+            },
+            Err(e) => tracing::warn!(account = %account_id, folder = %target.raw_name, err = %e, "增量 FLAGS 拉取失败"),
         }
     } else {
         let start = exists.saturating_sub(target.limit).saturating_add(1).max(1);
@@ -422,8 +440,7 @@ pub(crate) async fn fetch_folder(
                 max_uid = uid;
             }
             if let Some(raw) = f.body() {
-                let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+                let (unread, flagged) = extract_flags(f.flags());
                 let date = f.internal_date().map(|d| d.with_timezone(&Local));
                 raw_batch.push((uid, unread, flagged, date, raw.to_vec()));
             }

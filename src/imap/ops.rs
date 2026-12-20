@@ -5,13 +5,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use async_imap::types::Flag;
 use chrono::Local;
 use futures::TryStreamExt;
 use mail_parser::{MessageParser, MimeHeaders};
 
 use super::conn::{connect, ImapSession, SessionPool};
-use super::sync::FETCH_QUERY;
+use super::sync::{extract_flags, FETCH_QUERY};
 use crate::account::Account;
 use crate::mail::{parse::parse_raw, FolderKind, Mail};
 
@@ -282,8 +281,7 @@ pub async fn fetch_full_mail(
             let fetches: Vec<_> = stream.try_collect().await?;
             let f = fetches.first().ok_or_else(|| anyhow::anyhow!("服务器未返回邮件（UID {uid}）"))?;
             let raw = f.body().ok_or_else(|| anyhow::anyhow!("邮件正文为空（UID {uid}）"))?;
-            let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-            let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+            let (unread, flagged) = extract_flags(f.flags());
             let date = f.internal_date().map(|d| d.with_timezone(&Local));
             Ok((uidvalidity, unread, flagged, date, raw.to_vec()))
         }
@@ -406,8 +404,7 @@ pub async fn server_search(
             for f in fetches {
                 let uid = f.uid.unwrap_or(0);
                 if let Some(raw) = f.body() {
-                    let unread = !f.flags().any(|fl| matches!(fl, Flag::Seen));
-                    let flagged = f.flags().any(|fl| matches!(fl, Flag::Flagged));
+                    let (unread, flagged) = extract_flags(f.flags());
                     let date = f.internal_date().map(|d| d.with_timezone(&Local));
                     batch.push((uid, unread, flagged, date, raw.to_vec()));
                 }
