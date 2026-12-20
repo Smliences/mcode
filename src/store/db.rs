@@ -381,7 +381,7 @@ impl CacheDb {
 
     pub fn load_sync_states(&self, account: &str) -> Result<HashMap<String, SyncStateRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare("SELECT folder_raw, uidvalidity, min_seq, max_uid, exists_count FROM sync_state WHERE account = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT folder_raw, uidvalidity, min_seq, max_uid, exists_count FROM sync_state WHERE account = ?1")?;
         let mut out = HashMap::new();
         let rows = stmt.query_map(params![account], |r| {
             Ok((
@@ -498,7 +498,7 @@ impl CacheDb {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM folders WHERE account = ?1", params![account])?;
         {
-            let mut stmt = tx.prepare("INSERT INTO folders (account, raw_name, display_name, kind) VALUES (?1,?2,?3,?4)")?;
+            let mut stmt = tx.prepare_cached("INSERT INTO folders (account, raw_name, display_name, kind) VALUES (?1,?2,?3,?4)")?;
             for f in folders {
                 stmt.execute(params![account, f.raw_name, f.display_name, f.kind.to_db_str()])?;
             }
@@ -509,7 +509,7 @@ impl CacheDb {
 
     pub fn load_folders(&self, account: &str) -> Result<Vec<FolderInfo>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare("SELECT raw_name, display_name, kind FROM folders WHERE account = ?1")?;
+        let mut stmt = conn.prepare_cached("SELECT raw_name, display_name, kind FROM folders WHERE account = ?1")?;
         let rows = stmt.query_map(params![account], |r| {
             Ok(FolderInfo {
                 raw_name: r.get(0)?,
@@ -564,7 +564,7 @@ impl CacheDb {
 
     pub fn list_drafts(&self) -> Result<Vec<SavedDraft>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, account, to_json, cc_json, bcc_json, subject, body, att_json, in_reply_to, updated_at
              FROM drafts ORDER BY updated_at DESC",
         )?;
@@ -608,7 +608,7 @@ impl CacheDb {
             removed += conn.execute("DELETE FROM mails WHERE date_ts < ?1", params![cutoff])?;
         }
         if max_per_account > 0 {
-            let mut stmt = conn.prepare("SELECT DISTINCT account FROM mails")?;
+            let mut stmt = conn.prepare_cached("SELECT DISTINCT account FROM mails")?;
             let accts: Vec<String> = stmt.query_map([], |r| r.get(0))?.filter_map(|r| r.ok()).collect();
             for a in accts {
                 removed += conn.execute(
@@ -634,7 +634,7 @@ impl CacheDb {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut counts: HashMap<String, (Option<String>, usize, i64)> = HashMap::new();
         {
-            let mut stmt = conn.prepare("SELECT from_email, from_name, to_json, date_ts FROM mails ORDER BY date_ts DESC LIMIT 2000")?;
+            let mut stmt = conn.prepare_cached("SELECT from_email, from_name, to_json, date_ts FROM mails ORDER BY date_ts DESC LIMIT 2000")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -688,7 +688,7 @@ impl CacheDb {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let total_mails: i64 = conn.query_row("SELECT COUNT(*) FROM mails", [], |r| r.get(0)).optional()?.unwrap_or(0);
         let drafts: i64 = conn.query_row("SELECT COUNT(*) FROM drafts", [], |r| r.get(0)).optional()?.unwrap_or(0);
-        let mut stmt = conn.prepare("SELECT account, COUNT(*) FROM mails GROUP BY account ORDER BY COUNT(*) DESC")?;
+        let mut stmt = conn.prepare_cached("SELECT account, COUNT(*) FROM mails GROUP BY account ORDER BY COUNT(*) DESC")?;
         let per_account: Vec<(String, usize)> = stmt
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?
             .filter_map(|r| r.ok())

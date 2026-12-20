@@ -98,7 +98,7 @@ pub struct FolderChoice {
 
 #[derive(Debug, Clone)]
 pub struct VisibleRow {
-    pub account: String,
+    pub account: Arc<str>,
     pub index: usize,
     /// 会话串模式下的树形前缀（平铺模式为空串）
     pub thread_prefix: String,
@@ -352,14 +352,16 @@ impl App {
             return;
         }
         let q = Query::parse(&self.search_input);
-        // 非会话串模式预先把排序键（时间）取出来，避免排序比较函数里反复查 HashMap + 取 Vec 元素
-        let mut flat: Vec<(String, usize)> = Vec::new();
-        let mut keyed: Vec<(chrono::DateTime<Local>, String, usize)> = Vec::new();
+        // 非会话串模式预先把排序键（时间）取出来，避免排序比较函数里反复查 HashMap + 取 Vec 元素；
+        // 每个账号只分配一次 Arc<str>，可见列表里按邮件共享引用。
+        let mut flat: Vec<(Arc<str>, usize)> = Vec::new();
+        let mut keyed: Vec<(chrono::DateTime<Local>, Arc<str>, usize)> = Vec::new();
         for a in &self.accounts {
             if !self.account_in_active_filter(a) {
                 continue;
             }
             if let Some(ms) = self.mails_by_account.get(&a.id) {
+                let acct_id: Arc<str> = Arc::from(a.id.as_str());
                 for (i, m) in ms.iter().enumerate() {
                     if !self.folder_view.matches_mail(m) {
                         continue;
@@ -381,9 +383,9 @@ impl App {
                         continue;
                     }
                     if self.threaded {
-                        flat.push((a.id.clone(), i));
+                        flat.push((Arc::clone(&acct_id), i));
                     } else {
-                        keyed.push((m.date, a.id.clone(), i));
+                        keyed.push((m.date, Arc::clone(&acct_id), i));
                     }
                 }
             }
@@ -431,7 +433,7 @@ impl App {
 
     pub fn visible_mail_at(&self, idx: usize) -> Option<&Mail> {
         let row = self.visible_cache.get(idx)?;
-        self.mails_by_account.get(&row.account)?.get(row.index)
+        self.mails_by_account.get(row.account.as_ref())?.get(row.index)
     }
 
     pub fn selected_mail(&self) -> Option<&Mail> {
@@ -585,7 +587,7 @@ impl Drop for App {
 }
 
 /// 会话串归类算法：按 Message-ID / In-Reply-To / References 优先合并，无引用头时按规范化主题兜底。
-pub fn build_threaded_rows(flat: &[(String, usize)], mails_by_account: &HashMap<String, Vec<Mail>>) -> Vec<VisibleRow> {
+pub fn build_threaded_rows(flat: &[(Arc<str>, usize)], mails_by_account: &HashMap<String, Vec<Mail>>) -> Vec<VisibleRow> {
     let n = flat.len();
     if n == 0 {
         return vec![];
@@ -593,12 +595,12 @@ pub fn build_threaded_rows(flat: &[(String, usize)], mails_by_account: &HashMap<
 
     let mails: Vec<&Mail> = flat
         .iter()
-        .filter_map(|(a, i)| mails_by_account.get(a).and_then(|v| v.get(*i)))
+        .filter_map(|(a, i)| mails_by_account.get(a.as_ref()).and_then(|v| v.get(*i)))
         .collect();
     if mails.len() != n {
         return flat
             .iter()
-            .map(|(a, i)| VisibleRow { account: a.clone(), index: *i, thread_prefix: String::new() })
+            .map(|(a, i)| VisibleRow { account: Arc::clone(a), index: *i, thread_prefix: String::new() })
             .collect();
     }
 
@@ -692,7 +694,7 @@ pub fn build_threaded_rows(flat: &[(String, usize)], mails_by_account: &HashMap<
                 "├─ ".to_string()
             };
             let (acct, mi) = &flat[idx];
-            out.push(VisibleRow { account: acct.clone(), index: *mi, thread_prefix: prefix });
+            out.push(VisibleRow { account: Arc::clone(acct), index: *mi, thread_prefix: prefix });
         }
     }
     out

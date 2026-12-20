@@ -109,11 +109,14 @@ struct BackoffEntry {
     next_try: Option<Instant>,
 }
 
+const FOLDERS_TTL: Duration = Duration::from_secs(24 * 3600);
+
 pub struct Engine {
     global_sem: Arc<Semaphore>,
     per_host_limit: usize,
     host_sems: Mutex<HashMap<String, Arc<Semaphore>>>,
     backoff: Mutex<HashMap<String, BackoffEntry>>,
+    folders_refreshed_at: Mutex<HashMap<String, Instant>>,
     pool: SessionPool,
     resolver: Arc<Resolver>,
     cache: Option<Arc<CacheDb>>,
@@ -130,10 +133,21 @@ impl Engine {
             per_host_limit: per_host.max(1),
             host_sems: Mutex::new(HashMap::new()),
             backoff: Mutex::new(HashMap::new()),
+            folders_refreshed_at: Mutex::new(HashMap::new()),
             pool: SessionPool::new(),
             resolver,
             cache,
         }
+    }
+
+    fn folders_are_fresh(&self, account_id: &str) -> bool {
+        let g = self.folders_refreshed_at.lock().unwrap_or_else(|e| e.into_inner());
+        g.get(account_id).is_some_and(|t| t.elapsed() < FOLDERS_TTL)
+    }
+
+    fn mark_folders_refreshed(&self, account_id: &str) {
+        let mut g = self.folders_refreshed_at.lock().unwrap_or_else(|e| e.into_inner());
+        g.insert(account_id.to_string(), Instant::now());
     }
 
     pub fn cache(&self) -> Option<&Arc<CacheDb>> {
@@ -299,8 +313,11 @@ impl Engine {
                 if load_from_cache {
                     if let Some(db) = engine.cache.clone() {
                         let aid = acct.id.clone();
+                        let need_folders = !engine.folders_are_fresh(&acct.id);
                         if let Ok((states, folders)) = tokio::task::spawn_blocking(move || {
-                            (db.load_sync_states(&aid).ok(), db.load_folders(&aid).ok())
+                            let states = db.load_sync_states(&aid).ok();
+                            let folders = if need_folders { None } else { db.load_folders(&aid).ok() };
+                            (states, folders)
                         })
                         .await
                         {
@@ -338,6 +355,9 @@ impl Engine {
                 match fetch_account(&acct, &password, &acct_opts).await {
                     Ok(out) => {
                         engine.reset_backoff(&acct.id);
+                        if !out.folders.is_empty() {
+                            engine.mark_folders_refreshed(&acct.id);
+                        }
                         let mails = engine
                             .persist_fetch_async(
                                 &acct.id,
@@ -556,6 +576,34 @@ impl Engine {
         });
     }
 
+    /// 统一收口 IMAP 写操作/附件操作的并发信号量、凭据解析与失败事件上报
+    fn spawn_acct_op<F, Fut>(
+        self: &Arc<Self>,
+        acct: Account,
+        timeout: Duration,
+        tx: mpsc::UnboundedSender<EngineEvent>,
+        f: F,
+    ) where
+        F: FnOnce(Arc<Engine>, Account, String, mpsc::UnboundedSender<EngineEvent>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let global_sem = Arc::clone(&engine.global_sem);
+            let _global = global_sem.acquire().await.expect("semaphore");
+            let host_sem = engine.host_sem(&acct.host);
+            let _host = host_sem.acquire().await.expect("host semaphore");
+            let pw = match engine.resolve_credential(&acct, timeout).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
+                    return;
+                }
+            };
+            f(engine, acct, pw, tx).await;
+        });
+    }
+
     /// 后台写操作：已读/未读
     pub fn op_set_seen_async(
         self: &Arc<Self>,
@@ -566,18 +614,7 @@ impl Engine {
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            let _global = engine.global_sem.acquire().await.expect("semaphore");
-            let host_sem = engine.host_sem(&acct.host);
-            let _host = host_sem.acquire().await.expect("host semaphore");
-            let pw = match engine.resolve_credential(&acct, timeout).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
-                    return;
-                }
-            };
+        self.spawn_acct_op(acct, timeout, tx, move |engine, acct, pw, tx| async move {
             match ops::set_seen(Some(&engine.pool), &acct, &pw, &folder, &uids, seen, timeout).await {
                 Ok(()) => {
                     if let Some(db) = engine.cache.clone() {
@@ -611,18 +648,7 @@ impl Engine {
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            let _global = engine.global_sem.acquire().await.expect("semaphore");
-            let host_sem = engine.host_sem(&acct.host);
-            let _host = host_sem.acquire().await.expect("host semaphore");
-            let pw = match engine.resolve_credential(&acct, timeout).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
-                    return;
-                }
-            };
+        self.spawn_acct_op(acct, timeout, tx, move |engine, acct, pw, tx| async move {
             match ops::set_flagged_batch(Some(&engine.pool), &acct, &pw, &folder, &uids, flagged, timeout).await {
                 Ok(()) => {
                     if let Some(db) = engine.cache.clone() {
@@ -660,18 +686,7 @@ impl Engine {
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            let _global = engine.global_sem.acquire().await.expect("semaphore");
-            let host_sem = engine.host_sem(&acct.host);
-            let _host = host_sem.acquire().await.expect("host semaphore");
-            let pw = match engine.resolve_credential(&acct, timeout).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
-                    return;
-                }
-            };
+        self.spawn_acct_op(acct, timeout, tx, move |engine, acct, pw, tx| async move {
             match ops::delete_mails(Some(&engine.pool), &acct, &pw, &folder, &uids, trash_folder.as_deref(), timeout).await {
                 Ok(()) => {
                     if let Some(db) = engine.cache.clone() {
@@ -709,18 +724,7 @@ impl Engine {
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            let _global = engine.global_sem.acquire().await.expect("semaphore");
-            let host_sem = engine.host_sem(&acct.host);
-            let _host = host_sem.acquire().await.expect("host semaphore");
-            let pw = match engine.resolve_credential(&acct, timeout).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
-                    return;
-                }
-            };
+        self.spawn_acct_op(acct, timeout, tx, move |engine, acct, pw, tx| async move {
             match ops::move_mails(Some(&engine.pool), &acct, &pw, &folder, &uids, &dest, timeout).await {
                 Ok(()) => {
                     if let Some(db) = engine.cache.clone() {
@@ -756,18 +760,7 @@ impl Engine {
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            let _global = engine.global_sem.acquire().await.expect("semaphore");
-            let host_sem = engine.host_sem(&acct.host);
-            let _host = host_sem.acquire().await.expect("host semaphore");
-            let pw = match engine.resolve_credential(&acct, timeout).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
-                    return;
-                }
-            };
+        self.spawn_acct_op(acct, timeout, tx, move |engine, acct, pw, tx| async move {
             match ops::fetch_full_mail(Some(&engine.pool), &acct, &pw, &folder, kind, uid, timeout).await {
                 Ok(mail) => {
                     let ui_mail = if let Some(db) = engine.cache.clone() {
@@ -820,18 +813,7 @@ impl Engine {
         timeout: Duration,
         tx: mpsc::UnboundedSender<EngineEvent>,
     ) {
-        let engine = Arc::clone(self);
-        tokio::spawn(async move {
-            let _global = engine.global_sem.acquire().await.expect("semaphore");
-            let host_sem = engine.host_sem(&acct.host);
-            let _host = host_sem.acquire().await.expect("host semaphore");
-            let pw = match engine.resolve_credential(&acct, timeout).await {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = tx.send(EngineEvent::OpFailed { account: acct.id.clone(), error: friendly(&acct, &e) });
-                    return;
-                }
-            };
+        self.spawn_acct_op(acct, timeout, tx, move |engine, acct, pw, tx| async move {
             match ops::download_attachments(Some(&engine.pool), &acct, &pw, &folder, uid, &out_dir, timeout).await {
                 Ok(files) => {
                     let _ = tx.send(EngineEvent::AttachmentsSaved { account: acct.id, files });

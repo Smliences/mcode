@@ -133,9 +133,37 @@ impl App {
         }
         let ids: Vec<String> = self.accounts.iter().filter(|a| self.account_in_active_filter(a)).map(|a| a.id.clone()).collect();
         if let Ok(hits) = db.search_fts(&ids, &self.search_input, 100) {
+            if hits.is_empty() {
+                return;
+            }
+            // 对命中的账号构建一次性 (folder_raw -> uid 集合) 索引，避免 O(hits * entry_len) 扫描
+            let mut seen_by_acct: HashMap<String, HashMap<String, std::collections::HashSet<u32>>> = HashMap::new();
             for m in hits {
                 let entry = self.mails_by_account.entry(m.account.clone()).or_default();
-                if !entry.iter().any(|x| x.folder_raw == m.folder_raw && x.uid == m.uid) {
+                let seen = if let Some(s) = seen_by_acct.get_mut(&m.account) {
+                    s
+                } else {
+                    let mut s: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
+                    for existing in entry.iter() {
+                        if let Some(uids) = s.get_mut(&existing.folder_raw) {
+                            uids.insert(existing.uid);
+                        } else {
+                            let mut uids = std::collections::HashSet::new();
+                            uids.insert(existing.uid);
+                            s.insert(existing.folder_raw.clone(), uids);
+                        }
+                    }
+                    seen_by_acct.entry(m.account.clone()).or_insert(s)
+                };
+                let is_new = if let Some(uids) = seen.get_mut(&m.folder_raw) {
+                    uids.insert(m.uid)
+                } else {
+                    let mut uids = std::collections::HashSet::new();
+                    uids.insert(m.uid);
+                    seen.insert(m.folder_raw.clone(), uids);
+                    true
+                };
+                if is_new {
                     entry.push(m);
                 }
             }
