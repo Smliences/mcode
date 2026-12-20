@@ -91,6 +91,7 @@ impl CacheDb {
             );
 
             CREATE INDEX IF NOT EXISTS idx_mails_acct_date ON mails(account, date_ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_mails_acct_kind_date ON mails(account, folder_kind, date_ts DESC);
             CREATE INDEX IF NOT EXISTS idx_mails_folder ON mails(account, folder_raw, uid);
 
             CREATE VIRTUAL TABLE IF NOT EXISTS mails_fts USING fts5(
@@ -191,9 +192,9 @@ impl CacheDb {
                 "#,
             )?;
             for m in mails {
-                // 缓存正文限制在 128KB，全量拉取的邮件也保留足够正文，避免巨大邮件把 cache.db 撑大
-                let body_trim: String = m.body.chars().take(131072).collect();
-                let html_trim = m.raw_html.as_ref().map(|h| h.chars().take(262144).collect::<String>());
+                // 零拷贝截断（按 UTF-8 字符边界），绝大多数邮件远小于上限，无需分配副本
+                let body_trim = truncate_bytes(&m.body, 131_072);
+                let html_trim = m.raw_html.as_deref().map(|h| truncate_bytes(h, 262_144));
                 stmt.execute(params![
                     m.account,
                     m.folder_raw,
@@ -231,7 +232,7 @@ impl CacheDb {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         if let Some(fraw) = folder_filter {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
                         from_name, from_email, to_json, subject, body, (raw_html IS NOT NULL), '',
                         links_json, att_json, unread, flagged, service, codes_json, vlink_json,
@@ -244,7 +245,7 @@ impl CacheDb {
                 out.push(m);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
                         from_name, from_email, to_json, subject, body, (raw_html IS NOT NULL), '',
                         links_json, att_json, unread, flagged, service, codes_json, vlink_json,
@@ -260,10 +261,23 @@ impl CacheDb {
         Ok(out)
     }
 
-    /// 本地 FTS5 全文检索（支持中英文关键词，返回匹配的邮件）
+    /// 本地全文检索：纯 ASCII 走 FTS5 索引（快且无膨胀）；含非 ASCII（如中文）时退回 LIKE 子串匹配，
+    /// 避免 unicode61 分词器把整句中文当成单个词导致漏检。
     pub fn search_fts(&self, accounts: &[String], query: &str, limit: usize) -> Result<Vec<Mail>> {
-        let q = sanitize_fts5(query);
-        if q.is_empty() || accounts.is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || accounts.is_empty() {
+            return Ok(vec![]);
+        }
+        let terms: Vec<&str> = trimmed.split_whitespace().filter(|w| !w.contains(':')).collect();
+        if terms.is_empty() {
+            return Ok(vec![]);
+        }
+        let has_non_ascii = terms.iter().any(|t| !t.is_ascii());
+        if has_non_ascii {
+            return self.search_like(accounts, &terms, limit);
+        }
+        let q = sanitize_fts5(trimmed);
+        if q.is_empty() {
             return Ok(vec![]);
         }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -285,6 +299,39 @@ impl CacheDb {
             bind.push(rusqlite::types::Value::Text(a.clone()));
         }
         bind.push(rusqlite::types::Value::Integer(limit as i64));
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_mail_light)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    fn search_like(&self, accounts: &[String], terms: &[&str], limit: usize) -> Result<Vec<Mail>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let acct_placeholders = (0..accounts.len()).map(|i| format!("?{}", i + 1)).collect::<Vec<_>>().join(",");
+        let mut conds = Vec::with_capacity(terms.len());
+        let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(accounts.len() + terms.len() + 1);
+        for a in accounts {
+            bind.push(rusqlite::types::Value::Text(a.clone()));
+        }
+        for term in terms {
+            let idx = bind.len() + 1;
+            let escaped = term.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            bind.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+            conds.push(format!(
+                "(subject LIKE ?{idx} ESCAPE '\\' OR body LIKE ?{idx} ESCAPE '\\' OR from_email LIKE ?{idx} ESCAPE '\\' OR COALESCE(from_name,'') LIKE ?{idx} ESCAPE '\\' OR COALESCE(service,'') LIKE ?{idx} ESCAPE '\\')"
+            ));
+        }
+        bind.push(rusqlite::types::Value::Integer(limit as i64));
+        let limit_idx = bind.len();
+        let sql = format!(
+            "SELECT account, folder_raw, folder_kind, uid, uidvalidity, message_id, date_ts,
+                    from_name, from_email, to_json, subject, body, (raw_html IS NOT NULL), '',
+                    links_json, att_json, unread, flagged, service, codes_json, vlink_json,
+                    in_reply_to, references_json, truncated
+             FROM mails
+             WHERE account IN ({acct_placeholders}) AND {}
+             ORDER BY date_ts DESC LIMIT ?{limit_idx}",
+            conds.join(" AND ")
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(bind), row_to_mail_light)?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
@@ -700,6 +747,18 @@ fn row_to_mail_light(r: &rusqlite::Row<'_>) -> rusqlite::Result<Mail> {
     })
 }
 
+/// 按 UTF-8 字符边界零拷贝截断至不超过 `max_bytes` 字节。
+fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn sanitize_fts5(input: &str) -> String {
     input
         .split_whitespace()
@@ -1056,6 +1115,82 @@ mod tests {
         for h in handles {
             h.join().unwrap().expect("并发 open 不应失败");
         }
+        cleanup(&p);
+    }
+
+    #[test]
+    fn truncate_bytes_respects_utf8_boundaries() {
+        assert_eq!(truncate_bytes("hello", 10), "hello");
+        assert_eq!(truncate_bytes("hello", 5), "hello");
+        assert_eq!(truncate_bytes("hello", 3), "hel");
+        // 每个中文字符占 3 字节，截断位置落在字符中间时应回退到完整字符边界
+        assert_eq!(truncate_bytes("你好世界", 6), "你好");
+        assert_eq!(truncate_bytes("你好世界", 7), "你好");
+        assert_eq!(truncate_bytes("你好世界", 8), "你好");
+        assert_eq!(truncate_bytes("你好世界", 2), "");
+    }
+
+    #[test]
+    fn search_fts_supports_cjk_substrings_and_escapes_wildcards() {
+        let (db, p) = temp_db("cjk-search");
+        let m1 = parse_raw(
+            "qq",
+            FolderKind::Inbox,
+            "INBOX",
+            1,
+            7,
+            true,
+            false,
+            None,
+            b"From: OpenAI <no-reply@openai.com>\r\nTo: u@qq.com\r\nSubject: login\r\n\r\n\xe6\x82\xa8\xe7\x9a\x84\xe9\xaa\x8c\xe8\xaf\x81\xe7\xa0\x81\xe6\x98\xaf 654321",
+        );
+        let m2 = parse_raw(
+            "qq",
+            FolderKind::Inbox,
+            "INBOX",
+            2,
+            7,
+            true,
+            false,
+            None,
+            b"From: Bank <no-reply@bank.com>\r\nTo: u@qq.com\r\nSubject: bill\r\n\r\n\xe6\x9c\xac\xe6\x9c\x88\xe8\xb4\xa6\xe5\x8d\x95 100% \xe5\xb7\xb2\xe7\xbb\x93\xe6\xb8\x85",
+        );
+        db.upsert_mails(&[m1, m2]).unwrap();
+
+        let hits = db.search_fts(&["qq".into()], "验证码", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].uid, 1);
+
+        let hits_multi = db.search_fts(&["qq".into()], "验证码 654321", 10).unwrap();
+        assert_eq!(hits_multi.len(), 1);
+        assert_eq!(hits_multi[0].uid, 1);
+
+        let hits_ascii = db.search_fts(&["qq".into()], "654321", 10).unwrap();
+        assert_eq!(hits_ascii.len(), 1);
+        assert_eq!(hits_ascii[0].uid, 1);
+
+        // `%` 不应被当作通配符误匹配全部邮件
+        let hits_pct = db.search_fts(&["qq".into()], "账单 100%", 10).unwrap();
+        assert_eq!(hits_pct.len(), 1);
+        assert_eq!(hits_pct[0].uid, 2);
+
+        cleanup(&p);
+    }
+
+    #[test]
+    fn acct_kind_date_index_exists() {
+        let (db, p) = temp_db("idx-kind-date");
+        let exists: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_mails_acct_kind_date'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1);
         cleanup(&p);
     }
 }

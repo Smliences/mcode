@@ -74,7 +74,7 @@
 前往 [GitHub Releases](https://github.com/Smliences/mcode/releases) 下载对应平台压缩包，解压后放入 `PATH` 目录：
 
 ```bash
-tar -xzf mcode-v0.2.0-x86_64-apple-darwin.tar.gz
+tar -xzf mcode-v0.3.1-x86_64-apple-darwin.tar.gz
 chmod +x mcode
 mv mcode /usr/local/bin/mcode   # 或 ~/software/bin/mcode
 ```
