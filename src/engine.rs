@@ -1049,3 +1049,79 @@ pub struct SyncSummary {
     pub failed: Vec<(String, FriendlyError)>,
     pub max_uids: HashMap<String, HashMap<String, u32>>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mail::parse::parse_raw;
+
+    fn mk_engine(cache: Option<Arc<CacheDb>>) -> Engine {
+        Engine::with_cache(4, 2, Arc::new(Resolver::new(PathBuf::new())), cache)
+    }
+
+    #[test]
+    fn backoff_escalates_and_resets() {
+        let eng = mk_engine(None);
+        assert!(eng.should_skip_backoff("qq").is_none());
+
+        assert_eq!(Engine::backoff_duration(0), Duration::from_secs(0));
+        assert_eq!(Engine::backoff_duration(1), Duration::from_secs(30));
+        assert_eq!(Engine::backoff_duration(2), Duration::from_secs(120));
+        assert_eq!(Engine::backoff_duration(3), Duration::from_secs(600));
+        assert_eq!(Engine::backoff_duration(10), Duration::from_secs(600));
+
+        let _ = eng.record_failure("qq");
+        assert!(eng.should_skip_backoff("qq").is_some());
+        assert!(eng.should_skip_backoff("gmail").is_none());
+
+        eng.reset_backoff("qq");
+        assert!(eng.should_skip_backoff("qq").is_none());
+
+        let _ = eng.record_failure("a");
+        let _ = eng.record_failure("b");
+        eng.reset_all_backoff();
+        assert!(eng.should_skip_backoff("a").is_none());
+        assert!(eng.should_skip_backoff("b").is_none());
+    }
+
+    #[test]
+    fn folders_ttl_tracks_freshness_per_account() {
+        let eng = mk_engine(None);
+        assert!(!eng.folders_are_fresh("qq"));
+        eng.mark_folders_refreshed("qq");
+        assert!(eng.folders_are_fresh("qq"));
+        assert!(!eng.folders_are_fresh("gmail"));
+
+        eng.folders_refreshed_at
+            .lock()
+            .unwrap()
+            .insert("qq".into(), Instant::now() - FOLDERS_TTL - Duration::from_secs(1));
+        assert!(!eng.folders_are_fresh("qq"));
+    }
+
+    #[tokio::test]
+    async fn persist_fetch_strips_large_fields_only_on_success() {
+        let path = std::env::temp_dir().join(format!("mcode-engine-persist-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Arc::new(CacheDb::open(&path).unwrap());
+        let eng = mk_engine(Some(Arc::clone(&db)));
+
+        let eml = b"From: a@x.com\r\nTo: u@x.com\r\nSubject: hi\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<b>hello</b>";
+        let m = parse_raw("qq", FolderKind::Inbox, "INBOX", 7, 1, true, false, None, eml);
+        assert!(m.raw_html.is_some() && !m.raw_headers.is_empty());
+
+        let mut cursors = HashMap::new();
+        cursors.insert("INBOX".into(), FolderCursor { uidvalidity: 1, exists: 1, min_seq: 1, max_uid: 7 });
+
+        let out = eng.persist_fetch_async("qq", vec![m], cursors, vec![], vec![]).await;
+        assert_eq!(out.len(), 1);
+        assert!(out[0].raw_html.is_none(), "写库成功后应从内存剥离 raw_html");
+        assert!(out[0].raw_headers.is_empty(), "写库成功后应从内存剥离 raw_headers");
+        assert!(db.load_raw_html("qq", "INBOX", 7).unwrap().is_some());
+        assert_eq!(db.load_sync_states("qq").unwrap().get("INBOX").map(|s| s.max_uid), Some(7));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("db-wal"));
+        let _ = std::fs::remove_file(path.with_extension("db-shm"));
+    }
+}

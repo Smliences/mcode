@@ -145,25 +145,11 @@ impl App {
                 } else {
                     let mut s: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
                     for existing in entry.iter() {
-                        if let Some(uids) = s.get_mut(&existing.folder_raw) {
-                            uids.insert(existing.uid);
-                        } else {
-                            let mut uids = std::collections::HashSet::new();
-                            uids.insert(existing.uid);
-                            s.insert(existing.folder_raw.clone(), uids);
-                        }
+                        super::events::insert_seen_uid(&mut s, &existing.folder_raw, existing.uid);
                     }
                     seen_by_acct.entry(m.account.clone()).or_insert(s)
                 };
-                let is_new = if let Some(uids) = seen.get_mut(&m.folder_raw) {
-                    uids.insert(m.uid)
-                } else {
-                    let mut uids = std::collections::HashSet::new();
-                    uids.insert(m.uid);
-                    seen.insert(m.folder_raw.clone(), uids);
-                    true
-                };
-                if is_new {
+                if super::events::insert_seen_uid(seen, &m.folder_raw, m.uid) {
                     entry.push(m);
                 }
             }
