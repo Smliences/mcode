@@ -86,32 +86,38 @@ pub fn parse_raw(
             .unwrap_or_else(Local::now)
     });
 
-    // 收集纯文本与 HTML 正文
-    let mut text_parts = Vec::new();
+    // 收集纯文本与 HTML 正文（直接拼入单个缓冲区，避免 Vec<String> + join 的二次拷贝）
+    let mut text_buf = String::new();
     for i in 0..msg.text_body_count() {
         if let Some(t) = msg.body_text(i) {
-            let t = t.trim();
-            if !t.is_empty() {
-                text_parts.push(t.to_string());
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                if !text_buf.is_empty() {
+                    text_buf.push_str("\n\n");
+                }
+                text_buf.push_str(trimmed);
             }
         }
     }
-    let mut html_parts = Vec::new();
+    let mut html_buf = String::new();
     for i in 0..msg.html_body_count() {
         if let Some(h) = msg.body_html(i) {
-            let h = h.trim();
-            if !h.is_empty() {
-                html_parts.push(h.to_string());
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                if !html_buf.is_empty() {
+                    html_buf.push('\n');
+                }
+                html_buf.push_str(trimmed);
             }
         }
     }
 
-    let raw_html = if html_parts.is_empty() { None } else { Some(html_parts.join("\n")) };
+    let raw_html = if html_buf.is_empty() { None } else { Some(html_buf) };
     let has_html = raw_html.is_some();
     let emphasis = raw_html.as_deref().map(extract_html_emphasis).unwrap_or_default();
 
-    let body = if !text_parts.is_empty() {
-        clean_text(&text_parts.join("\n\n"))
+    let body = if !text_buf.is_empty() {
+        clean_text(&text_buf)
     } else if let Some(html) = &raw_html {
         clean_text(&html_to_text(html))
     } else {

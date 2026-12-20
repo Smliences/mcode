@@ -1,5 +1,6 @@
 //! IMAP 批量写操作、按需拉取完整正文/附件、APPEND 已发送与服务端 SEARCH（全部支持 60s 短连接池复用）。
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,8 +18,52 @@ use crate::mail::{parse::parse_raw, FolderKind, Mail};
 /// IMAP 单封原始拉取结果：(uid, unread, flagged, INTERNALDATE, 原始邮件字节)
 pub type RawMailFetch = (u32, bool, bool, Option<chrono::DateTime<Local>>, Vec<u8>);
 
+/// 将 UID 集合压缩为 RFC 3501 sequence-set（如 `[1,2,3,5,7,8]` -> `"1:3,5,7:8"`），
+/// 既避免为每个 UID 分配临时 String，也缩短大批量操作时的 IMAP 命令行长度。
 fn join_uids(uids: &[u32]) -> String {
-    uids.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(",")
+    if uids.is_empty() {
+        return String::new();
+    }
+    let mut sorted = uids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = String::with_capacity(sorted.len() * 4);
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &u in &sorted[1..] {
+        if u == end.saturating_add(1) {
+            end = u;
+        } else {
+            push_uid_range(&mut out, start, end);
+            start = u;
+            end = u;
+        }
+    }
+    push_uid_range(&mut out, start, end);
+    out
+}
+
+fn push_uid_range(out: &mut String, start: u32, end: u32) {
+    if !out.is_empty() {
+        out.push(',');
+    }
+    if start == end {
+        let _ = write!(out, "{start}");
+    } else {
+        let _ = write!(out, "{start}:{end}");
+    }
+}
+
+async fn delete_and_expunge(session: &mut ImapSession, uid_set: &str) -> Result<()> {
+    {
+        let stream = session.uid_store(uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
+        stream.try_for_each(|_| async { Ok(()) }).await?;
+    }
+    {
+        let stream = session.expunge().await?;
+        stream.try_for_each(|_| async { Ok(()) }).await?;
+    }
+    Ok(())
 }
 
 async fn acquire_session(pool: Option<&SessionPool>, acct: &Account, password: &str, timeout: Duration) -> Result<ImapSession> {
@@ -58,7 +103,7 @@ pub async fn set_seen(
             let seq = join_uids(uids);
             let op = if seen { "+FLAGS.SILENT (\\Seen)" } else { "-FLAGS.SILENT (\\Seen)" };
             let stream = session.uid_store(&seq, op).await.context("UID STORE \\Seen")?;
-            let _: Vec<_> = stream.try_collect().await?;
+            stream.try_for_each(|_| async { Ok(()) }).await?;
             Ok(())
         }
         .await;
@@ -91,7 +136,7 @@ pub async fn set_flagged_batch(
             let seq = join_uids(uids);
             let op = if flagged { "+FLAGS.SILENT (\\Flagged)" } else { "-FLAGS.SILENT (\\Flagged)" };
             let stream = session.uid_store(&seq, op).await.context("UID STORE \\Flagged")?;
-            let _: Vec<_> = stream.try_collect().await?;
+            stream.try_for_each(|_| async { Ok(()) }).await?;
             Ok(())
         }
         .await;
@@ -138,15 +183,7 @@ async fn move_in_session(session: &mut ImapSession, uid_set: &str, dest: &str) -
         return Ok(());
     }
     session.uid_copy(uid_set, dest).await.with_context(|| format!("UID COPY 到 {dest} 失败"))?;
-    {
-        let stream = session.uid_store(uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
-        let _: Vec<_> = stream.try_collect().await?;
-    }
-    {
-        let stream = session.expunge().await?;
-        let _: Vec<_> = stream.try_collect().await?;
-    }
-    Ok(())
+    delete_and_expunge(session, uid_set).await
 }
 
 /// 批量删除邮件：移到废纸篓；如果已在废纸篓或没有废纸篓则彻底删除
@@ -170,14 +207,7 @@ pub async fn delete_mails(
             if let Some(trash) = trash_folder.filter(|t| !t.eq_ignore_ascii_case(folder)) {
                 move_in_session(&mut session, &seq, trash).await?;
             } else {
-                {
-                    let stream = session.uid_store(&seq, "+FLAGS.SILENT (\\Deleted)").await?;
-                    let _: Vec<_> = stream.try_collect().await?;
-                }
-                {
-                    let stream = session.expunge().await?;
-                    let _: Vec<_> = stream.try_collect().await?;
-                }
+                delete_and_expunge(&mut session, &seq).await?;
             }
             Ok(())
         }
@@ -408,5 +438,19 @@ pub async fn server_search(
     match tokio::time::timeout(timeout, fut).await {
         Ok(r) => r,
         Err(_) => bail!("服务端搜索超时（{}s）", timeout.as_secs()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_uids_compresses_ranges_and_dedups() {
+        assert_eq!(join_uids(&[]), "");
+        assert_eq!(join_uids(&[42]), "42");
+        assert_eq!(join_uids(&[5, 3, 1, 2, 4, 3]), "1:5");
+        assert_eq!(join_uids(&[10, 12, 13, 14, 20, 21, 100]), "10,12:14,20:21,100");
+        assert_eq!(join_uids(&[u32::MAX - 1, u32::MAX]), format!("{}:{}", u32::MAX - 1, u32::MAX));
     }
 }
