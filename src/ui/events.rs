@@ -153,6 +153,41 @@ pub fn apply_incoming_flags(entry: &mut [Mail], flag_updates: &[(String, u32, bo
     }
 }
 
+/// 向 `seen`（folder_raw -> uid 集合）记录一封邮件；仅在首次见到该文件夹时分配文件夹名。
+pub(super) fn insert_seen_uid(
+    seen: &mut HashMap<String, std::collections::HashSet<u32>>,
+    folder_raw: &str,
+    uid: u32,
+) -> bool {
+    if let Some(uids) = seen.get_mut(folder_raw) {
+        uids.insert(uid)
+    } else {
+        let mut uids = std::collections::HashSet::new();
+        uids.insert(uid);
+        seen.insert(folder_raw.to_string(), uids);
+        true
+    }
+}
+
+/// 将 `mails` 中尚未存在于 `entry` 的邮件追加进去；返回是否确实新增了邮件。
+pub(super) fn dedup_append_mails(entry: &mut Vec<Mail>, mails: Vec<Mail>) -> bool {
+    if mails.is_empty() {
+        return false;
+    }
+    let mut seen: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
+    for m in entry.iter() {
+        insert_seen_uid(&mut seen, &m.folder_raw, m.uid);
+    }
+    let mut appended = false;
+    for m in mails {
+        if insert_seen_uid(&mut seen, &m.folder_raw, m.uid) {
+            entry.push(m);
+            appended = true;
+        }
+    }
+    appended
+}
+
 impl App {
     pub(super) fn ensure_idle_started(&mut self, account_id: &str) {
         if !self.cfg.idle || self.idle_started.contains(account_id) || self.idle_started.len() >= 8 {
@@ -284,33 +319,7 @@ impl App {
                 let n = mails.len();
                 if n > 0 {
                     let entry = self.mails_by_account.entry(account.clone()).or_default();
-                    // 每个文件夹仅 clone 一次文件夹名，避免对已有全部邮件逐封 clone
-                    let mut seen: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
-                    for m in entry.iter() {
-                        if let Some(uids) = seen.get_mut(&m.folder_raw) {
-                            uids.insert(m.uid);
-                        } else {
-                            let mut uids = std::collections::HashSet::new();
-                            uids.insert(m.uid);
-                            seen.insert(m.folder_raw.clone(), uids);
-                        }
-                    }
-                    let mut appended = false;
-                    for m in mails {
-                        let is_new = if let Some(uids) = seen.get_mut(&m.folder_raw) {
-                            uids.insert(m.uid)
-                        } else {
-                            let mut uids = std::collections::HashSet::new();
-                            uids.insert(m.uid);
-                            seen.insert(m.folder_raw.clone(), uids);
-                            true
-                        };
-                        if is_new {
-                            entry.push(m);
-                            appended = true;
-                        }
-                    }
-                    if appended {
+                    if dedup_append_mails(entry, mails) {
                         entry.sort_by_key(|a| std::cmp::Reverse(a.date));
                         self.mark_visible_dirty();
                     }
@@ -541,5 +550,24 @@ mod tests {
         let mut entry: Vec<Mail> = vec![];
         apply_incoming_flags(&mut entry, &[("INBOX".to_string(), 1, false, true)]);
         assert!(entry.is_empty());
+    }
+
+    #[test]
+    fn dedup_append_skips_duplicates_and_tracks_folders() {
+        let mut entry = vec![mk("qq", "INBOX", 1, "a", 100), mk("qq", "Sent", 1, "s", 90)];
+        assert!(!dedup_append_mails(&mut entry, vec![]));
+
+        let appended = dedup_append_mails(
+            &mut entry,
+            vec![
+                mk("qq", "INBOX", 1, "dup", 100),
+                mk("qq", "INBOX", 2, "new-inbox", 110),
+                mk("qq", "Archive", 1, "new-folder", 120),
+            ],
+        );
+        assert!(appended);
+        assert_eq!(entry.len(), 4);
+        assert_eq!(entry[0].subject, "a");
+        assert!(!dedup_append_mails(&mut entry, vec![mk("qq", "Archive", 1, "dup2", 120)]));
     }
 }
