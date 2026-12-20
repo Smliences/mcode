@@ -524,7 +524,7 @@ fn build_preview_lines(
         Span::styled(mail.from.display(), p.title()),
     ]));
     if !mail.to.is_empty() {
-        let to_s: Vec<String> = mail.to.iter().map(|a| a.email.clone()).collect();
+        let to_s: Vec<&str> = mail.to.iter().map(|a| a.email.as_str()).collect();
         lines.push(Line::from(vec![
             Span::styled("To    ", p.subtle()),
             Span::styled(to_s.join(", "), p.muted()),
