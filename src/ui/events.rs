@@ -282,17 +282,38 @@ impl App {
             EngineEvent::SearchResults { account, mails } => {
                 self.searching_server = false;
                 let n = mails.len();
-                let entry = self.mails_by_account.entry(account.clone()).or_default();
-                let mut seen: std::collections::HashSet<(String, u32)> =
-                    entry.iter().map(|m| (m.folder_raw.clone(), m.uid)).collect();
-                for m in mails {
-                    if seen.insert((m.folder_raw.clone(), m.uid)) {
-                        entry.push(m);
-                    }
-                }
-                entry.sort_by_key(|a| std::cmp::Reverse(a.date));
-                self.mark_visible_dirty();
                 if n > 0 {
+                    let entry = self.mails_by_account.entry(account.clone()).or_default();
+                    // 每个文件夹仅 clone 一次文件夹名，避免对已有全部邮件逐封 clone
+                    let mut seen: HashMap<String, std::collections::HashSet<u32>> = HashMap::new();
+                    for m in entry.iter() {
+                        if let Some(uids) = seen.get_mut(&m.folder_raw) {
+                            uids.insert(m.uid);
+                        } else {
+                            let mut uids = std::collections::HashSet::new();
+                            uids.insert(m.uid);
+                            seen.insert(m.folder_raw.clone(), uids);
+                        }
+                    }
+                    let mut appended = false;
+                    for m in mails {
+                        let is_new = if let Some(uids) = seen.get_mut(&m.folder_raw) {
+                            uids.insert(m.uid)
+                        } else {
+                            let mut uids = std::collections::HashSet::new();
+                            uids.insert(m.uid);
+                            seen.insert(m.folder_raw.clone(), uids);
+                            true
+                        };
+                        if is_new {
+                            entry.push(m);
+                            appended = true;
+                        }
+                    }
+                    if appended {
+                        entry.sort_by_key(|a| std::cmp::Reverse(a.date));
+                        self.mark_visible_dirty();
+                    }
                     self.set_toast(format!("服务端搜索：{account} 命中 {n} 封历史邮件"));
                 }
             }

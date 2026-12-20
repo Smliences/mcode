@@ -264,54 +264,6 @@ impl Engine {
         }
     }
 
-    fn spawn_persist_bg(
-        &self,
-        account_id: String,
-        mails: Vec<Mail>,
-        cursors: HashMap<String, FolderCursor>,
-        folders: Vec<FolderInfo>,
-        flag_updates: Vec<(String, u32, bool, bool)>,
-    ) {
-        let Some(db) = self.cache.clone() else { return };
-        tokio::task::spawn_blocking(move || {
-            if !folders.is_empty() {
-                if let Err(e) = db.save_folders(&account_id, &folders) {
-                    tracing::warn!(account = %account_id, err = %e, "缓存文件夹列表失败");
-                }
-            }
-            let mut stored_ok = true;
-            if !mails.is_empty() {
-                if let Err(e) = db.upsert_mails(&mails) {
-                    tracing::warn!(account = %account_id, count = mails.len(), err = %e, "写入邮件缓存失败");
-                    stored_ok = false;
-                }
-            }
-            // 写库失败时不推进游标，否则这批邮件在后续增量同步里会被跳过
-            if !stored_ok {
-                return;
-            }
-            for (f, c) in &cursors {
-                if let Err(e) = db.save_sync_state(
-                    &account_id,
-                    f,
-                    &SyncStateRow {
-                        uidvalidity: c.uidvalidity,
-                        min_seq: c.min_seq,
-                        max_uid: c.max_uid,
-                        exists_count: c.exists,
-                    },
-                ) {
-                    tracing::warn!(account = %account_id, folder = %f, err = %e, "写入同步游标失败");
-                }
-            }
-            if !flag_updates.is_empty() {
-                if let Err(e) = db.apply_flag_updates(&account_id, &flag_updates) {
-                    tracing::warn!(account = %account_id, err = %e, "写入标志变更失败");
-                }
-            }
-        });
-    }
-
     /// 并发拉取一批账号。`use_cache_incremental = true` 且缓存存在时走增量同步（只拉新邮件 + FLAGS）。
     pub async fn sync_accounts(
         self: &Arc<Self>,
@@ -338,21 +290,30 @@ impl Engine {
             let engine = Arc::clone(self);
             let acct = acct.clone();
             let mut acct_opts = opts.clone();
+            let load_from_cache = per_account_after.is_none() && use_cache_incremental;
             if let Some(map) = per_account_after.and_then(|m| m.get(&acct.id)) {
                 acct_opts.after_uid = map.clone();
-            } else if use_cache_incremental {
-                if let Some(db) = &engine.cache {
-                    if let Ok(states) = db.load_sync_states(&acct.id) {
-                        acct_opts.cached_states = states;
-                    }
-                    if let Ok(folders) = db.load_folders(&acct.id) {
-                        acct_opts.cached_folders = folders;
-                    }
-                }
             }
-            let is_incremental = !acct_opts.cached_states.is_empty() || !acct_opts.after_uid.is_empty();
             let tx = tx.clone();
             set.spawn(async move {
+                if load_from_cache {
+                    if let Some(db) = engine.cache.clone() {
+                        let aid = acct.id.clone();
+                        if let Ok((states, folders)) = tokio::task::spawn_blocking(move || {
+                            (db.load_sync_states(&aid).ok(), db.load_folders(&aid).ok())
+                        })
+                        .await
+                        {
+                            if let Some(states) = states {
+                                acct_opts.cached_states = states;
+                            }
+                            if let Some(folders) = folders {
+                                acct_opts.cached_folders = folders;
+                            }
+                        }
+                    }
+                }
+                let is_incremental = !acct_opts.cached_states.is_empty() || !acct_opts.after_uid.is_empty();
                 let _global = engine.global_sem.acquire().await.expect("semaphore");
                 let host_sem = engine.host_sem(&acct.host);
                 let _host = host_sem.acquire().await.expect("host semaphore");
@@ -607,6 +568,9 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _global = engine.global_sem.acquire().await.expect("semaphore");
+            let host_sem = engine.host_sem(&acct.host);
+            let _host = host_sem.acquire().await.expect("host semaphore");
             let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -649,6 +613,9 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _global = engine.global_sem.acquire().await.expect("semaphore");
+            let host_sem = engine.host_sem(&acct.host);
+            let _host = host_sem.acquire().await.expect("host semaphore");
             let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -695,6 +662,9 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _global = engine.global_sem.acquire().await.expect("semaphore");
+            let host_sem = engine.host_sem(&acct.host);
+            let _host = host_sem.acquire().await.expect("host semaphore");
             let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -741,6 +711,9 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _global = engine.global_sem.acquire().await.expect("semaphore");
+            let host_sem = engine.host_sem(&acct.host);
+            let _host = host_sem.acquire().await.expect("host semaphore");
             let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -785,6 +758,9 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _global = engine.global_sem.acquire().await.expect("semaphore");
+            let host_sem = engine.host_sem(&acct.host);
+            let _host = host_sem.acquire().await.expect("host semaphore");
             let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -794,18 +770,37 @@ impl Engine {
             };
             match ops::fetch_full_mail(Some(&engine.pool), &acct, &pw, &folder, kind, uid, timeout).await {
                 Ok(mail) => {
-                    let mut ui_mail = mail.clone();
-                    if let Some(db) = engine.cache.clone() {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            if let Err(e) = db.upsert_mails(std::slice::from_ref(&mail)) {
-                                tracing::warn!(err = %e, "写入完整正文缓存失败");
+                    let ui_mail = if let Some(db) = engine.cache.clone() {
+                        let aid = acct.id.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            let mut mail = mail;
+                            let stored_ok = match db.upsert_mails(std::slice::from_ref(&mail)) {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    tracing::warn!(account = %aid, err = %e, "写入完整正文缓存失败");
+                                    false
+                                }
+                            };
+                            if stored_ok {
+                                mail.raw_html = None;
+                                mail.raw_headers.clear();
+                                mail.raw_headers.shrink_to_fit();
+                                mail.emphasis.clear();
+                                mail.emphasis.shrink_to_fit();
                             }
+                            mail
                         })
-                        .await;
-                        ui_mail.raw_html = None;
-                        ui_mail.raw_headers.clear();
-                        ui_mail.emphasis.clear();
-                    }
+                        .await
+                        {
+                            Ok(m) => m,
+                            Err(e) => {
+                                tracing::warn!(account = %acct.id, err = %e, "完整正文落盘任务异常中止");
+                                return;
+                            }
+                        }
+                    } else {
+                        mail
+                    };
                     let _ = tx.send(EngineEvent::FullMailLoaded { account: acct.id, mail: ui_mail });
                 }
                 Err(e) => {
@@ -827,6 +822,9 @@ impl Engine {
     ) {
         let engine = Arc::clone(self);
         tokio::spawn(async move {
+            let _global = engine.global_sem.acquire().await.expect("semaphore");
+            let host_sem = engine.host_sem(&acct.host);
+            let _host = host_sem.acquire().await.expect("host semaphore");
             let pw = match engine.resolve_credential(&acct, timeout).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -870,7 +868,9 @@ impl Engine {
             match crate::smtp::send_mail_with_raw(&acct, &pw, &mail, timeout).await {
                 Ok((_, raw_mime)) => {
                     if acct.append_sent {
-                        let _ = ops::append_to_sent(Some(&engine.pool), &acct, &pw, sent_folder.as_deref(), &raw_mime, timeout).await;
+                        if let Err(e) = ops::append_to_sent(Some(&engine.pool), &acct, &pw, sent_folder.as_deref(), &raw_mime, timeout).await {
+                            tracing::warn!(account = %acct.id, err = %e, "已发送邮件写入已发送箱（APPEND）失败");
+                        }
                     }
                     let _ = tx.send(EngineEvent::MailSent { account: acct.id, to: to_str });
                 }
@@ -896,20 +896,28 @@ impl Engine {
         tokio::spawn(async move {
             let mut retry_delay = Duration::from_secs(10);
             loop {
-                let Ok(pw) = engine.resolve_credential(&acct, conn_timeout).await else {
-                    let _ = tx.send(EngineEvent::IdleStatusChanged {
-                        account: acct.id.clone(),
-                        status: IdleStatus::Inactive,
-                    });
-                    tokio::time::sleep(retry_delay).await;
-                    retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
-                    continue;
+                let pw = match engine.resolve_credential(&acct, conn_timeout).await {
+                    Ok(pw) => pw,
+                    Err(e) => {
+                        tracing::warn!(account = %acct.id, err = %e, retry_secs = retry_delay.as_secs(), "IDLE 解析凭据失败，稍后重试");
+                        let _ = tx.send(EngineEvent::IdleStatusChanged {
+                            account: acct.id.clone(),
+                            status: IdleStatus::Inactive,
+                        });
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(Duration::from_secs(300));
+                        continue;
+                    }
                 };
-                let cached_inbox = engine
-                    .cache
-                    .as_ref()
-                    .and_then(|db| db.load_sync_states(&acct.id).ok())
-                    .and_then(|mut m| m.remove("INBOX"));
+                let cached_inbox = if let Some(db) = engine.cache.clone() {
+                    let aid = acct.id.clone();
+                    tokio::task::spawn_blocking(move || db.load_sync_states(&aid).ok().and_then(|mut m| m.remove("INBOX")))
+                        .await
+                        .ok()
+                        .flatten()
+                } else {
+                    None
+                };
 
                 let tx_active = tx.clone();
                 let acct_id_active = acct.id.clone();
@@ -931,38 +939,34 @@ impl Engine {
                         });
                     },
                     move |batch| {
-                        let mut cursors = HashMap::new();
-                        let mut max_uids = HashMap::new();
-                        if batch.cursor.max_uid > 0 {
-                            max_uids.insert("INBOX".to_string(), batch.cursor.max_uid);
+                        if tx_fetch.is_closed() {
+                            return false;
                         }
-                        cursors.insert("INBOX".to_string(), batch.cursor);
-                        let mut ui_mails = batch.mails.clone();
-                        eng_fetch.spawn_persist_bg(
-                            acct_id_fetch.clone(),
-                            batch.mails,
-                            cursors.clone(),
-                            vec![],
-                            batch.flag_updates.clone(),
-                        );
-                        if eng_fetch.cache.is_some() {
-                            for m in &mut ui_mails {
-                                m.raw_html = None;
-                                m.raw_headers.clear();
-                                m.emphasis.clear();
+                        let eng = Arc::clone(&eng_fetch);
+                        let tx_ev = tx_fetch.clone();
+                        let aid = acct_id_fetch.clone();
+                        // 先确认落盘成功再剥离大字段并推送给 UI，避免写库竞态与整份 clone
+                        tokio::spawn(async move {
+                            let mut cursors = HashMap::new();
+                            let mut max_uids = HashMap::new();
+                            if batch.cursor.max_uid > 0 {
+                                max_uids.insert("INBOX".to_string(), batch.cursor.max_uid);
                             }
-                        }
-                        tx_fetch
-                            .send(EngineEvent::MailsArrived {
-                                account: acct_id_fetch.clone(),
-                                mails: ui_mails,
+                            cursors.insert("INBOX".to_string(), batch.cursor);
+                            let mails = eng
+                                .persist_fetch_async(&aid, batch.mails, cursors.clone(), vec![], batch.flag_updates.clone())
+                                .await;
+                            let _ = tx_ev.send(EngineEvent::MailsArrived {
+                                account: aid,
+                                mails,
                                 max_uids,
                                 cursors,
                                 folders: vec![],
                                 flag_updates: batch.flag_updates,
                                 merge_mode: true,
-                            })
-                            .is_ok()
+                            });
+                        });
+                        true
                     },
                 )
                 .await;
@@ -976,7 +980,8 @@ impl Engine {
                         break;
                     }
                     Ok(IdleLoopExit::Stopped) => break,
-                    Err(_) => {
+                    Err(e) => {
+                        tracing::warn!(account = %acct.id, err = %e, retry_secs = retry_delay.as_secs(), "IDLE 连接断开，稍后重连");
                         let _ = tx.send(EngineEvent::IdleStatusChanged {
                             account: acct.id.clone(),
                             status: IdleStatus::Inactive,
